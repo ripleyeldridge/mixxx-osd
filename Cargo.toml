@@ -1,0 +1,16 @@
+[package]
+name = "mixxosd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Local Icecast metadata receiver for Mixxx projector visuals"
+
+[dependencies]
+base64 = "0.22"
+form_urlencoded = "1.2"
+getrandom = "0.3"
+libc = "0.2"
+percent-encoding = "2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
