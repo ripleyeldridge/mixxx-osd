@@ -1,3 +1,4 @@
+use mixxosd::options::Options;
 use mixxosd::receiver::{Receiver, ReceiverConfig};
 use std::{
     env,
@@ -10,11 +11,15 @@ use std::{
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
+    let options = Options::parse(env::args_os().skip(1)).map_err(io::Error::other)?;
+    if options.help {
         println!(
-            "mixxosd — local Icecast metadata receiver\n\
+            "mixxosd — Mixxx metadata and embedded video output\n\
              \nRun without arguments; metadata/state snapshots are JSON on stdout.\n\
+             --gui: open the graphical control window\n\
+             --video PATH: local looping background video (requires --gui)\n\
+             --screen NAME: explicitly start fullscreen on this exact monitor name\n\
+             --windowed: start a windowed test output instead (requires --gui)\n\
              MIXXOSD_PORT: listen port (default 18765, loopback only)\n\
              MIXXOSD_PASSWORD: optional source credential from the environment\n\
              Otherwise a private credential file is created in $XDG_CONFIG_HOME/mixxosd\n\
@@ -23,10 +28,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
         return Ok(());
     }
-    if !args.is_empty() {
-        return Err("unsupported arguments; use --help".into());
-    }
-
     let password = load_password()?;
     let mut config = ReceiverConfig::new(&password)?;
     if let Some(port) = env::var_os("MIXXOSD_PORT") {
@@ -43,6 +44,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "Listening on {} — Mixxx: Icecast 2, mount {mount}, login source",
         receiver.local_addr()?
     );
+    if options.gui {
+        let updates = receiver.subscribe();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(receiver.run(async {
+            let _ = stopped.await;
+        }));
+        let result = mixxosd::gui::run(options, updates);
+        let _ = shutdown.send(());
+        server.await??;
+        result.map_err(io::Error::other)?;
+        return Ok(());
+    }
     eprintln!("Waiting for Mixxx. Audio is discarded; metadata changes are JSON on stdout.");
     let mut updates = receiver.subscribe();
     let server = receiver.run(async {

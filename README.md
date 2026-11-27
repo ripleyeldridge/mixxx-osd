@@ -1,13 +1,67 @@
 # mixxosd
 
-A Rust companion for future Mixxx projector visuals. The initial implementation
-is a **local Icecast metadata receiver only**. There is no video or UI yet.
+A Rust companion for Mixxx projector visuals. It includes a local Icecast metadata
+receiver and basic two-window video output using **embedded libmpv**. OBS, an
+external Icecast server and the mpv executable are not required.
 
 ## Run
 
 Install a Rust toolchain supporting edition 2024 (Rust 1.85 or newer), then run
 `cargo run --locked` from this directory. Use `cargo run --locked -- --help` for
 environment options. Stop with Ctrl-C.
+
+### Graphical mode
+
+Run `cargo run --locked -- --gui` for the control window. Paste a local video path,
+select the projector in the display dropdown, and click **Start output**.
+Fullscreen output is never started on an arbitrary/default display.
+
+For a small, safe test window, run
+`cargo run --locked -- --gui --windowed --video /path/to/background.mp4`.
+
+To explicitly start fullscreen on a named display, run
+`cargo run --locked -- --gui --screen HDMI-A-1 --video /path/to/background.mp4`.
+
+Use the exact name shown in the dropdown. Missing or ambiguous names leave only
+the control window open. Configure the desktop to extend displays, not mirror.
+The audience output has no controls, hides its cursor, and displays the club-night
+name plus live artist/title (or the unparsed song string) over the video.
+Disconnected metadata is hidden immediately; club branding continues.
+
+Controls support load/restart, pause/resume, stop video, stop output, branding-only
+and blackout. Closing the audience window or pressing Escape **while it is
+focused** stops projection but leaves the controls/receiver running. Close the
+control window or press Ctrl-C to quit. Videos loop with audio and subtitles
+disabled; Mixxx remains responsible for sound.
+
+Linux with working OpenGL/EGL and the runtime `libmpv.so.2` library is required for
+video (typically the Ubuntu `libmpv2` package). Headers or `libmpv-dev` are not
+required: the stable C API is loaded dynamically. Missing libmpv reports an error
+in Controls when starting output; headless receiver operation is unaffected.
+Native Wayland uses EGL with independent window contexts; X11 prefers GLX and
+shares one context across both window surfaces. Native Wayland is the recommended
+path for this prototype. On the tested Mesa/XWayland stack, external X11 image
+capture combined with context switching can stall the graphics driver; do not
+use that path during a show. This remains a known qualification issue.
+
+Only regular local video files with common video extensions are accepted.
+Playlists, automatic sidecar/subtitle discovery, user mpv configuration/scripts,
+URL handling and referenced network protocols are disabled. Software decoding is
+used initially; video render targets are capped at 1920×1080 and presentation is
+scheduled at approximately 30 fps. This is a prototype, not a GPU-driver sandbox:
+native library failures can still terminate the application.
+
+Display topology is checked periodically. Missing/mismatched fullscreen targets
+stop output rather than deliberately redirecting it to another monitor.
+Compositors may briefly relocate a window before removal is observed; physical
+HDMI hotplug and projector testing are still required. There is no automatic
+restart after hotplug, screen-identity persistence, preview, file picker, saved
+show profiles, idle inhibition or music-video synchronisation yet.
+
+### Receiver-only mode
+
+Running without `--gui` preserves the original JSON-lines receiver, without
+creating windows or loading libmpv.
 
 The receiver listens on `127.0.0.1:18765` by default. It generates an
 owner-readable credential file at `$XDG_CONFIG_HOME/mixxosd/source-password`
@@ -46,8 +100,9 @@ Mixxx configuration is not modified automatically.
 `ReceiverSnapshot`; `run(shutdown_future)` serves until shutdown and cancels all
 active connections. Snapshot fields contain connection status, a session number,
 optional metadata, and its origin. Slow consumers coalesce updates instead of
-building an unbounded backlog. The CLI emits these snapshots as JSON lines on
-stdout; setup messages go to stderr.
+building an unbounded backlog. The receiver-only CLI emits these snapshots as
+JSON lines on stdout; graphical mode consumes the same snapshots internally.
+Setup messages go to stderr.
 
 Supported subset:
 
@@ -74,8 +129,9 @@ packet, field, connection and timeout limits bound resource use. Incomplete or
 invalid source traffic closes that connection; metadata/admin requests return
 HTTP errors without logging credentials.
 
-Actual Mixxx/libshout interoperability and projector operation must be verified on
-the DJ laptop before live use. Socket tests are not club qualification.
+The native libshout metadata path and basic native Wayland/X11 playback have been
+smoke-tested. Actual Mixxx track transitions, physical HDMI recovery and a full
+club-length rehearsal still need validation before live use.
 
 ## Development
 
@@ -84,3 +140,17 @@ the DJ laptop before live use. Socket tests are not club qualification.
 - `cargo test --locked`
 
 Cargo.lock is included for reproducible application dependency resolution.
+
+`python3 tests/graphics_smoke.py` is an opt-in graphical test. It builds a disposable
+clip using ffmpeg, opens windowed controls/output, waits for decoded frames, checks
+that playback stays alive through several loops, and verifies clean shutdown.
+Add `--x11` to force the X11 path and request a resize with xdotool.
+The experimental `--capture` option saves screenshots under `target/gui-smoke/`
+using ImageMagick, but can reproduce the Mesa/XWayland stall noted above.
+Add `--interactive` to also test
+pause/resume and closing/restarting output through injected input. That requires
+a compositor that permits X11 window activation; some Wayland/XWayland sessions
+refuse it. Interactive checks then fail rather than claiming they passed.
+It briefly focuses and interacts with the application's own windows; do not run
+it during a performance. Automated input checks are not qualified on the current
+Wayland/XWayland session. Physical input and HDMI hotplug remain manual tests.

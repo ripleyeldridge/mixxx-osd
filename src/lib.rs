@@ -1,5 +1,8 @@
 //! A local metadata sink, not an audio player or a full Icecast server.
 
+pub mod gui;
+pub mod media;
 pub mod metadata;
+pub mod options;
 mod protocol;
 pub mod receiver;
