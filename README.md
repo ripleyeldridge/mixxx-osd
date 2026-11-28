@@ -12,9 +12,16 @@ environment options. Stop with Ctrl-C.
 
 ### Graphical mode
 
-Run `cargo run --locked -- --gui` for the control window. Paste a local video path,
-select the projector in the display dropdown, and click **Start output**.
+Run `cargo run --locked -- --gui` for the control window. Click **Browse…** beside
+the video path to choose a local video, select the projector in the display
+dropdown, and click **Start output**.
 Fullscreen output is never started on an arbitrary/default display.
+
+The file chooser uses the Linux desktop's XDG portal and filters supported video
+extensions. It opens asynchronously, so an existing output keeps playing while
+you browse. Cancel leaves the current path unchanged. Selecting a video only
+fills the field: click **Load / restart** to change an already playing video.
+Manual path entry is still available.
 
 For a small, safe test window, run
 `cargo run --locked -- --gui --windowed --video /path/to/background.mp4`.
@@ -55,7 +62,7 @@ Display topology is checked periodically. Missing/mismatched fullscreen targets
 stop output rather than deliberately redirecting it to another monitor.
 Compositors may briefly relocate a window before removal is observed; physical
 HDMI hotplug and projector testing are still required. There is no automatic
-restart after hotplug, screen-identity persistence, preview, file picker, saved
+restart after hotplug, screen-identity persistence, preview, saved
 show profiles, idle inhibition or music-video synchronisation yet.
 
 ### Receiver-only mode

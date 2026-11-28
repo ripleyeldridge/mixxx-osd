@@ -1,4 +1,5 @@
 //! Two-window Linux output. The audience window never contains operator controls.
+mod file_picker;
 mod window;
 
 use crate::{
@@ -7,6 +8,7 @@ use crate::{
     receiver::{InputStatus, ReceiverSnapshot},
 };
 use egui::{Color32, FontId, Pos2, Rect, Vec2};
+use file_picker::{VideoPicker, apply_selection};
 use glow::HasContext;
 use glutin::display::GetGlDisplay;
 use std::{
@@ -46,6 +48,7 @@ pub fn run(options: Options, updates: watch::Receiver<ReceiverSnapshot>) -> Resu
         .run_app(&mut app)
         .map_err(|error| error.to_string());
     signal.abort();
+    app.file_picker.take();
     // Free output and its mpv renderer before the control/display resources.
     app.output.take();
     app.control.take();
@@ -54,6 +57,7 @@ pub fn run(options: Options, updates: watch::Receiver<ReceiverSnapshot>) -> Resu
 }
 
 struct App {
+    file_picker: Option<VideoPicker>,
     output: Option<Output>,
     control: Option<GlWindow>,
     updates: watch::Receiver<ReceiverSnapshot>,
@@ -74,6 +78,7 @@ struct App {
 impl App {
     fn new(options: Options, updates: watch::Receiver<ReceiverSnapshot>) -> Self {
         Self {
+            file_picker: None,
             output: None,
             control: None,
             windowed: options.windowed,
@@ -93,6 +98,18 @@ impl App {
             fatal: None,
             next_frame: Instant::now(),
             next_topology: Instant::now(),
+        }
+    }
+
+    fn poll_file_picker(&mut self) {
+        let result = self.file_picker.as_mut().and_then(VideoPicker::try_result);
+        if let Some(result) = result {
+            self.file_picker.take();
+            match result.and_then(|selected| apply_selection(&mut self.path, selected)) {
+                Ok(true) => self.error = None,
+                Ok(false) => {}
+                Err(error) => self.error = Some(error),
+            }
         }
     }
 
@@ -177,6 +194,7 @@ impl App {
         let mut start = false;
         let mut stop_output = false;
         let mut load = false;
+        let mut browse = false;
         let mut pause = false;
         let mut stop_video = false;
         let mut quit = false;
@@ -200,41 +218,93 @@ impl App {
                 ui.label("Club-night name");
                 ui.text_edit_singleline(&mut self.branding);
                 ui.label("Local video file");
-                ui.add(egui::TextEdit::singleline(&mut self.path)
-                    .desired_width(f32::INFINITY).hint_text("/path/to/background.mp4"));
                 ui.horizontal(|ui| {
-                    load = ui.add_enabled(self.output.is_some() && !self.path.is_empty(),
-                        egui::Button::new("Load / restart")).clicked();
-                    let paused = playback == Some(PlaybackState::Paused);
-                    pause = ui.add_enabled(matches!(playback, Some(PlaybackState::Playing | PlaybackState::Paused)),
-                        egui::Button::new(if paused { "Resume" } else { "Pause" })).clicked();
-                    stop_video = ui.add_enabled(self.output.is_some(), egui::Button::new("Stop video")).clicked();
+                    let width =
+                        (ui.available_width() - 96.0 - ui.spacing().item_spacing.x).max(40.0);
+                    ui.add_sized(
+                        [width, ui.spacing().interact_size.y],
+                        egui::TextEdit::singleline(&mut self.path)
+                            .hint_text("Choose a background video"),
+                    );
+                    browse = ui
+                        .add_enabled(
+                            self.file_picker.is_none(),
+                            egui::Button::new(if self.file_picker.is_some() {
+                                "Choosing…"
+                            } else {
+                                "Browse…"
+                            })
+                            .min_size(Vec2::new(96.0, 0.0)),
+                        )
+                        .clicked();
                 });
-                if let Some(playback) = &playback { ui.label(format!("Video: {playback:?}")); }
+                ui.horizontal(|ui| {
+                    load = ui
+                        .add_enabled(
+                            self.output.is_some() && !self.path.is_empty(),
+                            egui::Button::new("Load / restart"),
+                        )
+                        .clicked();
+                    let paused = playback == Some(PlaybackState::Paused);
+                    pause = ui
+                        .add_enabled(
+                            matches!(
+                                playback,
+                                Some(PlaybackState::Playing | PlaybackState::Paused)
+                            ),
+                            egui::Button::new(if paused { "Resume" } else { "Pause" }),
+                        )
+                        .clicked();
+                    stop_video = ui
+                        .add_enabled(self.output.is_some(), egui::Button::new("Stop video"))
+                        .clicked();
+                });
+                if let Some(playback) = &playback {
+                    ui.label(format!("Video: {playback:?}"));
+                }
                 ui.separator();
                 ui.add_enabled_ui(self.output.is_none(), |ui| {
                     ui.checkbox(&mut self.windowed, "Windowed test output (no fullscreen)");
                     ui.add_enabled_ui(!self.windowed, |ui| {
                         egui::ComboBox::from_id_salt("output-monitor")
-                            .selected_text(self.selected.as_ref().map(monitor_label).unwrap_or_else(|| "Select projector / display".into()))
+                            .selected_text(
+                                self.selected
+                                    .as_ref()
+                                    .map(monitor_label)
+                                    .unwrap_or_else(|| "Select projector / display".into()),
+                            )
                             .show_ui(ui, |ui| {
                                 for monitor in &self.monitors {
-                                    ui.selectable_value(&mut self.selected, Some(monitor.clone()), monitor_label(monitor));
+                                    ui.selectable_value(
+                                        &mut self.selected,
+                                        Some(monitor.clone()),
+                                        monitor_label(monitor),
+                                    );
                                 }
                             });
                     });
                 });
                 ui.horizontal(|ui| {
-                    start = ui.add_enabled(self.output.is_none() && (self.windowed || self.selected.is_some()),
-                        egui::Button::new("Start output")).clicked();
-                    stop_output = ui.add_enabled(self.output.is_some(), egui::Button::new("Stop output")).clicked();
+                    start = ui
+                        .add_enabled(
+                            self.output.is_none() && (self.windowed || self.selected.is_some()),
+                            egui::Button::new("Start output"),
+                        )
+                        .clicked();
+                    stop_output = ui
+                        .add_enabled(self.output.is_some(), egui::Button::new("Stop output"))
+                        .clicked();
                     ui.checkbox(&mut self.blackout, "Blackout");
                     ui.checkbox(&mut self.branding_only, "Branding only");
                 });
                 ui.weak("Escape in the output window stops projection. Close controls to quit.");
-                if let Some(error) = &self.error { ui.colored_label(Color32::LIGHT_RED, error); }
+                if let Some(error) = &self.error {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
                 ui.separator();
-                ui.weak("Prototype: no saved profiles, file picker, preview or automatic video synchronisation.");
+                ui.weak(
+                    "Prototype: no saved profiles, preview or automatic video synchronisation.",
+                );
                 quit = ui.button("Quit").clicked();
             });
         });
@@ -244,6 +314,9 @@ impl App {
         control.present()?;
         if self.blackout != previous_blackout {
             eprintln!("Blackout {}.", if self.blackout { "on" } else { "off" });
+        }
+        if browse {
+            self.file_picker = Some(VideoPicker::open(&control.window, &self.path));
         }
 
         if stop_output {
@@ -415,6 +488,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_file_picker();
         let now = Instant::now();
         if now >= self.next_topology {
             self.refresh_monitors(event_loop);
@@ -433,6 +507,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.file_picker.take();
         self.stop_output();
         self.control.take();
     }

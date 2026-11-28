@@ -20,6 +20,10 @@ use std::{
 };
 use tokio::sync::watch;
 
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "mkv", "webm", "mov", "avi", "ogv", "mpg", "mpeg",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaybackState {
     Idle,
@@ -431,10 +435,7 @@ pub fn validate_video(path: &Path) -> Result<PathBuf, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !matches!(
-        extension.as_str(),
-        "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "ogv" | "mpg" | "mpeg"
-    ) {
+    if !VIDEO_EXTENSIONS.contains(&extension.as_str()) {
         return Err(
             "unsupported video extension; use MP4, MKV, WebM, MOV, AVI, OGV or MPEG".into(),
         );
