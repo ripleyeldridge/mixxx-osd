@@ -17,7 +17,7 @@ impl Fixture {
         let mut random = [0; 8];
         getrandom::fill(&mut random).unwrap();
         let suffix = u64::from_le_bytes(random);
-        let directory = std::env::temp_dir().join(format!("mixxosd-test-{suffix:016x}"));
+        let directory = std::env::temp_dir().join(format!("mixxx-osd-test-{suffix:016x}"));
         fs::create_dir(&directory).unwrap();
         Self {
             directory,
@@ -26,17 +26,22 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_mixxosd"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mixxx-osd"));
         command
+            .env_remove("MIXXX_OSD_PASSWORD")
             .env_remove("MIXXOSD_PASSWORD")
-            .env("MIXXOSD_PORT", "0")
+            .env_remove("MIXXOSD_PORT")
+            .env("MIXXX_OSD_PORT", "0")
             .env("XDG_CONFIG_HOME", &self.directory);
         command
     }
 
     fn launch(&mut self) {
-        let child = self
-            .command()
+        self.launch_command(self.command());
+    }
+
+    fn launch_command(&mut self, mut command: Command) {
+        let child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -78,7 +83,7 @@ impl Drop for Fixture {
 fn generates_private_credential_and_reuses_it_without_disclosing_it() {
     let mut fixture = Fixture::new();
     fixture.launch();
-    let path = fixture.directory.join("mixxosd/source-password");
+    let path = fixture.directory.join("mixxx-osd/source-password");
     let metadata = fs::metadata(&path).unwrap();
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     assert_eq!(metadata.len(), 48);
@@ -98,9 +103,9 @@ fn help_does_not_create_configuration() {
     assert!(
         String::from_utf8(output.stdout)
             .unwrap()
-            .contains("MIXXOSD_PORT")
+            .contains("MIXXX_OSD_PORT")
     );
-    assert!(!fixture.directory.join("mixxosd").exists());
+    assert!(!fixture.directory.join("mixxx-osd").exists());
 }
 
 #[test]
@@ -108,10 +113,57 @@ fn rejects_publicly_readable_credential_and_symlink() {
     let mut fixture = Fixture::new();
     fixture.launch();
     fixture.stop();
-    let path = fixture.directory.join("mixxosd/source-password");
+    let path = fixture.directory.join("mixxx-osd/source-password");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(!fixture.command().output().unwrap().status.success());
     fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink("/dev/null", &path).unwrap();
     assert!(!fixture.command().output().unwrap().status.success());
+}
+
+#[test]
+fn reuses_legacy_credential_directory_without_creating_a_new_password() {
+    let mut fixture = Fixture::new();
+    fixture.launch();
+    fixture.stop();
+    let legacy = fixture.directory.join("mixxosd");
+    fs::rename(fixture.directory.join("mixxx-osd"), &legacy).unwrap();
+    let before = fs::metadata(legacy.join("source-password"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    fixture.launch();
+    fixture.stop();
+    assert!(!fixture.directory.join("mixxx-osd").exists());
+    assert_eq!(
+        fs::metadata(legacy.join("source-password"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        before
+    );
+}
+
+#[test]
+fn accepts_legacy_environment_credential() {
+    let mut fixture = Fixture::new();
+    let mut command = fixture.command();
+    command.env("MIXXOSD_PASSWORD", "fixture-only");
+    fixture.launch_command(command);
+    fixture.stop();
+    assert!(!fixture.directory.join("mixxx-osd").exists());
+}
+
+#[test]
+fn primary_environment_names_take_precedence_over_legacy_names() {
+    let mut fixture = Fixture::new();
+    let mut command = fixture.command();
+    command.env("MIXXOSD_PORT", "invalid-port");
+    fixture.launch_command(command);
+    fixture.stop();
+    let mut command = fixture.command();
+    command
+        .env_remove("MIXXX_OSD_PORT")
+        .env("MIXXOSD_PORT", "invalid-port");
+    assert!(!command.output().unwrap().status.success());
 }

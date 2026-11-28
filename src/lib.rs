@@ -4,5 +4,6 @@ pub mod gui;
 pub mod media;
 pub mod metadata;
 pub mod options;
+pub mod preferences;
 mod protocol;
 pub mod receiver;

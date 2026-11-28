@@ -1,4 +1,4 @@
-# mixxosd
+# mixxx-osd
 
 A Rust companion for Mixxx projector visuals. It includes a local Icecast metadata
 receiver and basic two-window video output using **embedded libmpv**. OBS, an
@@ -22,6 +22,14 @@ extensions. It opens asynchronously, so an existing output keeps playing while
 you browse. Cancel leaves the current path unchanged. Selecting a video only
 fills the field: click **Load / restart** to change an already playing video.
 Manual path entry is still available.
+
+The last entered club-night name and video path are saved automatically to
+`$XDG_CONFIG_HOME/mixxx-osd/settings.json` (normally
+`~/.config/mixxx-osd/settings.json`). Writes are debounced and atomic on a
+background worker; pending changes are flushed on normal exit. These fields
+are restored next time, but projection is not started automatically.
+An explicit `--video` argument overrides the remembered path. A missing video
+can remain remembered until its drive is reconnected or another file is selected.
 
 For a small, safe test window, run
 `cargo run --locked -- --gui --windowed --video /path/to/background.mp4`.
@@ -71,13 +79,24 @@ Running without `--gui` preserves the original JSON-lines receiver, without
 creating windows or loading libmpv.
 
 The receiver listens on `127.0.0.1:18765` by default. It generates an
-owner-readable credential file at `$XDG_CONFIG_HOME/mixxosd/source-password`
-(normally `~/.config/mixxosd/source-password`). Open that file privately to copy
+owner-readable credential file at `$XDG_CONFIG_HOME/mixxx-osd/source-password`
+(normally `~/.config/mixxx-osd/source-password`). Open that file privately to copy
 the password into Mixxx; the application never prints its contents.
 
-Alternatively, supply `MIXXOSD_PASSWORD` through your environment/secret manager.
+Alternatively, supply `MIXXX_OSD_PASSWORD` through your environment/secret manager.
 Do not put real credentials in command-line arguments or checked-in files.
-`MIXXOSD_PORT` changes the listen port; update the Mixxx connection to match.
+`MIXXX_OSD_PORT` changes the listen port; update the Mixxx connection to match.
+
+### Upgrading from mixxosd
+
+The application and executable are now named `mixxx-osd`, and the project
+directory is `/home/estrangelace/Projects/mixxx-osd`.
+**Change the mount in Mixxx's broadcasting connection to `/mixxx-osd`.**
+The port remains `18765`. If an existing password file is found under
+`~/.config/mixxosd/source-password` (or the equivalent XDG config directory),
+it is reused unless a new-name credential already exists. No password reset is
+needed. Legacy `MIXXOSD_PORT` and `MIXXOSD_PASSWORD` variables remain accepted;
+the new `MIXXX_OSD_*` variables take precedence when both are present.
 
 ## Mixxx setup
 
@@ -87,14 +106,14 @@ In Preferences → Live Broadcasting, add a connection:
 - Host: `127.0.0.1`
 - Port: `18765`
 - Login: `source`
-- Mount: `/mixxosd`
+- Mount: `/mixxx-osd`
 - Password: the generated credential or the credential supplied through the environment
 - Format: Ogg Vorbis; a low bitrate such as 32 kbps mono is sufficient
 - Enable UTF-8 metadata and **Dynamically update Ogg Vorbis metadata**.
 - Disable custom static artist/title metadata and enable automatic reconnect.
 - Leave public-stream listing disabled.
 
-Start mixxosd, enable Live Broadcasting in Mixxx, then play and change tracks.
+Start mixxx-osd, enable Live Broadcasting in Mixxx, then play and change tracks.
 Check that the terminal shows metadata changes, not just `"status":"connected"`.
 Audio is continuously drained and discarded, never decoded, played, recorded or
 relayed. No separate Icecast installation or internet connection is needed.
@@ -117,7 +136,7 @@ Supported subset:
 - SOURCE (`HTTP/1.0`, `HTTP/1.1`, or `ICE/1.0`) and HTTP PUT source connections.
 - `Expect: 100-continue`, raw/length-delimited bodies and chunked transfer encoding
   without trailers; one active source per configured mount.
-- GET `/admin/metadata?mount=/mixxosd&mode=updinfo&artist=...&title=...`.
+- GET `/admin/metadata?mount=/mixxx-osd&mode=updinfo&artist=...&title=...`.
 - Authenticated GET `/status-json.xsl` for a minimal Icecast-shaped status.
 - Incremental Ogg Vorbis comments, including TCP fragmentation and continued
   packets. Admin updates take priority over codec headers for the source session.

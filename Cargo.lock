@@ -1099,7 +1099,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mixxosd"
+name = "mixxx-osd"
 version = "0.1.0"
 dependencies = [
  "base64",

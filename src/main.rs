@@ -1,12 +1,11 @@
-use mixxosd::options::Options;
-use mixxosd::receiver::{Receiver, ReceiverConfig};
+use mixxx_osd::options::Options;
+use mixxx_osd::receiver::{Receiver, ReceiverConfig};
 use std::{
     env,
     error::Error,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
 };
 
 #[tokio::main(worker_threads = 2)]
@@ -14,28 +13,29 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::parse(env::args_os().skip(1)).map_err(io::Error::other)?;
     if options.help {
         println!(
-            "mixxosd — Mixxx metadata and embedded video output\n\
+            "mixxx-osd — Mixxx metadata and embedded video output\n\
              \nRun without arguments; metadata/state snapshots are JSON on stdout.\n\
              --gui: open the graphical control window\n\
              --video PATH: local looping background video (requires --gui)\n\
              --screen NAME: explicitly start fullscreen on this exact monitor name\n\
              --windowed: start a windowed test output instead (requires --gui)\n\
-             MIXXOSD_PORT: listen port (default 18765, loopback only)\n\
-             MIXXOSD_PASSWORD: optional source credential from the environment\n\
-             Otherwise a private credential file is created in $XDG_CONFIG_HOME/mixxosd\n\
-             (or ~/.config/mixxosd). Credentials are never printed.\n\
+             MIXXX_OSD_PORT: listen port (default 18765, loopback only)\n\
+             MIXXX_OSD_PASSWORD: optional source credential from the environment\n\
+             Legacy MIXXOSD_PORT and MIXXOSD_PASSWORD are also accepted.\n\
+             Otherwise a private credential file is created in $XDG_CONFIG_HOME/mixxx-osd\n\
+             (or ~/.config/mixxx-osd). Credentials are never printed.\n\
              Press Ctrl-C to stop."
         );
         return Ok(());
     }
     let password = load_password()?;
     let mut config = ReceiverConfig::new(&password)?;
-    if let Some(port) = env::var_os("MIXXOSD_PORT") {
+    if let Some(port) = env::var_os("MIXXX_OSD_PORT").or_else(|| env::var_os("MIXXOSD_PORT")) {
         let port: u16 = port
             .to_str()
-            .ok_or("MIXXOSD_PORT must be a valid port")?
+            .ok_or("MIXXX_OSD_PORT must be a valid port")?
             .parse()
-            .map_err(|_| "MIXXOSD_PORT must be a valid port")?;
+            .map_err(|_| "MIXXX_OSD_PORT must be a valid port")?;
         config.address.set_port(port);
     }
     let mount = config.mount.clone();
@@ -50,7 +50,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let server = tokio::spawn(receiver.run(async {
             let _ = stopped.await;
         }));
-        let result = mixxosd::gui::run(options, updates);
+        let result = mixxx_osd::gui::run(options, updates);
         let _ = shutdown.send(());
         server.await??;
         result.map_err(io::Error::other)?;
@@ -83,7 +83,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn write_snapshot(snapshot: &mixxosd::receiver::ReceiverSnapshot) -> io::Result<()> {
+fn write_snapshot(snapshot: &mixxx_osd::receiver::ReceiverSnapshot) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, snapshot)?;
     writeln!(stdout)?;
@@ -91,27 +91,32 @@ fn write_snapshot(snapshot: &mixxosd::receiver::ReceiverSnapshot) -> io::Result<
 }
 
 fn load_password() -> Result<String, Box<dyn Error>> {
-    if let Some(password) = env::var_os("MIXXOSD_PASSWORD") {
-        eprintln!("Using the credential supplied through MIXXOSD_PASSWORD (value hidden).");
+    if let Some(password) =
+        env::var_os("MIXXX_OSD_PASSWORD").or_else(|| env::var_os("MIXXOSD_PASSWORD"))
+    {
+        eprintln!("Using the credential supplied through the environment (value hidden).");
         return password
             .into_string()
-            .map_err(|_| "MIXXOSD_PASSWORD must be UTF-8".into());
+            .map_err(|_| "MIXXX_OSD_PASSWORD must be UTF-8".into());
     }
-    let config_home = match env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => PathBuf::from(env::var_os("HOME").ok_or("HOME is unset")?).join(".config"),
+    let config_home = mixxx_osd::preferences::config_home()?;
+    let preferred = config_home.join("mixxx-osd");
+    let legacy = config_home.join("mixxosd");
+    // Reuse an existing credential without reading or rewriting it during migration.
+    let directory = if !preferred.join("source-password").try_exists()?
+        && legacy.join("source-password").try_exists()?
+    {
+        legacy
+    } else {
+        preferred
     };
-    if !config_home.is_absolute() {
-        return Err("configuration directory must be an absolute path".into());
-    }
-    let directory = config_home.join("mixxosd");
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&directory)?;
     let directory_metadata = fs::symlink_metadata(&directory)?;
     if !directory_metadata.is_dir() || directory_metadata.permissions().mode() & 0o077 != 0 {
-        return Err("mixxosd configuration directory must be private and not a symlink".into());
+        return Err("mixxx-osd configuration directory must be private and not a symlink".into());
     }
     let path = directory.join("source-password");
     let mut random = [0u8; 24];

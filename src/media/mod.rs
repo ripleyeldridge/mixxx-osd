@@ -239,7 +239,7 @@ impl Player {
         let shutdown = Arc::new(AtomicBool::new(false));
         let stopped = shutdown.clone();
         let worker = std::thread::Builder::new()
-            .name("mixxosd-mpv".into())
+            .name("mixxx-osd-mpv".into())
             .spawn(move || worker(core, received, updates, stopped))
             .map_err(|error| error.to_string())?;
         Ok(Self {
@@ -450,7 +450,7 @@ mod tests {
     #[test]
     fn rejects_urls_missing_files_and_directories() {
         assert!(validate_video(Path::new("https://example.org/video.mp4")).is_err());
-        assert!(validate_video(Path::new("/nonexistent/mixxosd.mp4")).is_err());
+        assert!(validate_video(Path::new("/nonexistent/mixxx-osd.mp4")).is_err());
         assert!(validate_video(&std::env::temp_dir()).is_err());
     }
 }

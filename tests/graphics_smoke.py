@@ -2,6 +2,7 @@
 """Opt-in native graphics smoke test; deliberately not run by cargo test."""
 import argparse
 import base64
+import json
 import os
 from pathlib import Path
 import re
@@ -28,21 +29,22 @@ def main():
     captures = root / "target/gui-smoke"
     captures.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="mixxosd-video-") as directory:
+    with tempfile.TemporaryDirectory(prefix="mixxx-osd-video-") as directory:
         clip = Path(directory) / "pattern.mp4"
         subprocess.run([
             "ffmpeg", "-n", "-hide_banner", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
             "-t", "2", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip),
         ], check=True)
-        os.environ["MIXXOSD_PASSWORD"] = secrets.token_hex(24)
+        os.environ["MIXXX_OSD_PASSWORD"] = secrets.token_hex(24)
         environment = os.environ.copy()
-        environment["MIXXOSD_PORT"] = "0"
+        environment["MIXXX_OSD_PORT"] = "0"
+        environment["XDG_CONFIG_HOME"] = str(Path(directory) / "config")
         if args.x11:
             environment.pop("WAYLAND_DISPLAY", None)
             environment.pop("WAYLAND_SOCKET", None)
         app = subprocess.Popen([
-            str(root / "target/debug/mixxosd"), "--gui", "--windowed", "--video", str(clip),
+            str(root / "target/debug/mixxx-osd"), "--gui", "--windowed", "--video", str(clip),
         ], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         logs = []
         reader = threading.Thread(target=lambda: logs.extend(app.stderr), daemon=True)
@@ -62,7 +64,7 @@ def main():
             return subprocess.check_output(["xdotool", *map(str, arguments)], text=True, timeout=5).strip()
 
         def find_window(suffix):
-            windows = xdo("search", "--all", "--pid", app.pid, "--name", "mixxosd.*" + suffix).splitlines()
+            windows = xdo("search", "--all", "--pid", app.pid, "--name", "mixxx-osd.*" + suffix).splitlines()
             assert len(windows) == 1
             return windows[0]
 
@@ -81,17 +83,17 @@ def main():
             assert match
             port = int(match.group(1))
             auth = base64.b64encode(
-                ("source:" + os.environ["MIXXOSD_PASSWORD"]).encode()
+                ("source:" + os.environ["MIXXX_OSD_PASSWORD"]).encode()
             ).decode()
             source = socket.create_connection(("127.0.0.1", port), timeout=3)
             source.sendall((
-                "SOURCE /mixxosd HTTP/1.0\r\nAuthorization: Basic " + auth + "\r\n\r\n"
+                "SOURCE /mixxx-osd HTTP/1.0\r\nAuthorization: Basic " + auth + "\r\n\r\n"
             ).encode())
             assert b"200 OK" in source.recv(4096)
             with socket.create_connection(("127.0.0.1", port), timeout=3) as update:
                 update.sendall((
-                    "GET /admin/metadata?mount=/mixxosd&mode=updinfo"
-                    "&artist=Mixxosd&title=Projection+test HTTP/1.0\r\n"
+                    "GET /admin/metadata?mount=/mixxx-osd&mode=updinfo"
+                    "&artist=mixxx-osd&title=Projection+test HTTP/1.0\r\n"
                     "Authorization: Basic " + auth + "\r\n\r\n"
                 ).encode())
                 assert b"200 OK" in update.recv(4096)
@@ -136,7 +138,12 @@ def main():
             app.send_signal(signal.SIGINT)
             assert app.wait(timeout=10) == 0, "Unclean application shutdown"
             reader.join(timeout=2)
-            assert os.environ["MIXXOSD_PASSWORD"] not in "".join(logs), "Credential disclosure"
+            assert os.environ["MIXXX_OSD_PASSWORD"] not in "".join(logs), "Credential disclosure"
+            settings = json.loads(
+                (Path(directory) / "config/mixxx-osd/settings.json").read_text()
+            )
+            assert settings["video_path"] == str(clip), "Last video path was not saved"
+            assert settings["club_night"] == "Club night", "Club-night preference was not saved"
             print("PASS: native video/metadata smoke test, loop and clean shutdown.")
             if args.x11:
                 print("X11 playback and a resize request tested.")
@@ -146,7 +153,7 @@ def main():
                 print("Pause/resume, blackout and output restart tested with injected X11 input.")
         except Exception:
             print("Application diagnostics:\n" + "".join(logs).replace(
-                os.environ["MIXXOSD_PASSWORD"], "[redacted]"
+                os.environ["MIXXX_OSD_PASSWORD"], "[redacted]"
             ))
             raise
         finally:

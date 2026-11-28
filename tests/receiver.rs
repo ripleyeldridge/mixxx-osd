@@ -1,5 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use mixxosd::receiver::{InputStatus, MetadataOrigin, Receiver, ReceiverConfig, ReceiverSnapshot};
+use mixxx_osd::receiver::{
+    InputStatus, MetadataOrigin, Receiver, ReceiverConfig, ReceiverSnapshot,
+};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -66,7 +68,7 @@ impl Server {
     async fn source(&self, method: &str, headers: &str) -> TcpStream {
         let mut socket = TcpStream::connect(self.address).await.unwrap();
         socket.write_all(format!(
-            "{method} /mixxosd HTTP/1.1\r\n{}Content-Type: application/ogg\r\n{headers}\r\n",
+            "{method} /mixxx-osd HTTP/1.1\r\n{}Content-Type: application/ogg\r\n{headers}\r\n",
             authorization()
         ).as_bytes()).await.unwrap();
         let mut response = read_header(&mut socket).await;
@@ -152,7 +154,7 @@ async fn replaces_metadata_and_retains_raw_song() {
     let mut server = Server::start().await;
     let _source = server.source("SOURCE", "").await;
     let response = server.request(
-        "/admin/metadata?mount=%2Fmixxosd&mode=updinfo&artist=Bj%C3%B6rk&title=J%C3%B3ga&album=Homogenic&year=1997",
+        "/admin/metadata?mount=%2Fmixxx-osd&mode=updinfo&artist=Bj%C3%B6rk&title=J%C3%B3ga&album=Homogenic&year=1997",
         true
     ).await;
     assert!(response.starts_with("HTTP/1.0 200"));
@@ -161,7 +163,7 @@ async fn replaces_metadata_and_retains_raw_song() {
     assert_eq!(snapshot.origin, Some(MetadataOrigin::Admin));
     server
         .request(
-            "/admin/metadata?mount=/mixxosd&mode=updinfo&song=A+-+B+-+Remix",
+            "/admin/metadata?mount=/mixxx-osd&mode=updinfo&song=A+-+B+-+Remix",
             true,
         )
         .await;
@@ -180,18 +182,21 @@ async fn rejects_missing_source_wrong_mount_and_malformed_queries() {
     let mut server = Server::start().await;
     assert!(
         server
-            .request("/admin/metadata?mount=/mixxosd&mode=updinfo&title=A", true)
+            .request(
+                "/admin/metadata?mount=/mixxx-osd&mode=updinfo&title=A",
+                true
+            )
             .await
             .starts_with("HTTP/1.0 409")
     );
     let _source = server.source("SOURCE", "").await;
     for query in [
         "mount=/other&mode=updinfo&title=A",
-        "mount=/mixxosd&mode=wrong&title=A",
-        "mount=/mixxosd&mode=updinfo&title=%FF",
-        "mount=/mixxosd&mode=updinfo&title=%XX",
-        "mount=/mixxosd&mode=updinfo&title=%00",
-        "mount=/mixxosd&mode=updinfo&title=A&title=B",
+        "mount=/mixxx-osd&mode=wrong&title=A",
+        "mount=/mixxx-osd&mode=updinfo&title=%FF",
+        "mount=/mixxx-osd&mode=updinfo&title=%XX",
+        "mount=/mixxx-osd&mode=updinfo&title=%00",
+        "mount=/mixxx-osd&mode=updinfo&title=A&title=B",
     ] {
         assert!(
             server
@@ -209,12 +214,12 @@ async fn rejects_missing_source_wrong_mount_and_malformed_queries() {
 async fn empty_updates_and_duplicates_do_not_blank_track_or_notify() {
     let mut server = Server::start().await;
     let _source = server.source("SOURCE", "").await;
-    let target = "/admin/metadata?mount=/mixxosd&mode=updinfo&title=Same";
+    let target = "/admin/metadata?mount=/mixxx-osd&mode=updinfo&title=Same";
     server.request(target, true).await;
     server.wait_for(|s| s.metadata.is_some()).await;
     server.request(target, true).await;
     server
-        .request("/admin/metadata?mount=/mixxosd&mode=updinfo&song=", true)
+        .request("/admin/metadata?mount=/mixxx-osd&mode=updinfo&song=", true)
         .await;
     assert!(!server.updates.has_changed().unwrap());
     assert_eq!(
@@ -237,7 +242,7 @@ async fn source_disconnect_and_reconnect_reset_session_metadata() {
     let source = server.source("SOURCE", "").await;
     server
         .request(
-            "/admin/metadata?mount=/mixxosd&mode=updinfo&title=Old",
+            "/admin/metadata?mount=/mixxx-osd&mode=updinfo&title=Old",
             true,
         )
         .await;
@@ -263,7 +268,7 @@ async fn concurrent_source_is_rejected_without_disconnecting_first() {
     let _source = server.source("SOURCE", "").await;
     let mut other = TcpStream::connect(server.address).await.unwrap();
     other
-        .write_all(format!("SOURCE /mixxosd ICE/1.0\r\n{}\r\n", authorization()).as_bytes())
+        .write_all(format!("SOURCE /mixxx-osd ICE/1.0\r\n{}\r\n", authorization()).as_bytes())
         .await
         .unwrap();
     assert!(read_header(&mut other).await.starts_with("HTTP/1.0 409"));
@@ -293,7 +298,7 @@ async fn fragmented_source_headers_and_coalesced_vorbis_data() {
     let mut server = Server::start().await;
     let mut source = TcpStream::connect(server.address).await.unwrap();
     source.write_all(b"SOUR").await.unwrap();
-    let mut rest = format!("CE /mixxosd ICE/1.0\r\n{}\r\n", authorization()).into_bytes();
+    let mut rest = format!("CE /mixxx-osd ICE/1.0\r\n{}\r\n", authorization()).into_bytes();
     rest.extend(vorbis_page());
     source.write_all(&rest).await.unwrap();
     assert!(read_header(&mut source).await.starts_with("HTTP/1.0 200"));
@@ -335,7 +340,7 @@ async fn source_header_metadata_does_not_overwrite_admin_update() {
     let mut source = server.source("SOURCE", "").await;
     server
         .request(
-            "/admin/metadata?mount=/mixxosd&mode=updinfo&title=Authoritative",
+            "/admin/metadata?mount=/mixxx-osd&mode=updinfo&title=Authoritative",
             true,
         )
         .await;
@@ -366,7 +371,11 @@ async fn rejects_ambiguous_framing_and_duplicate_headers() {
         let mut socket = TcpStream::connect(server.address).await.unwrap();
         socket
             .write_all(
-                format!("PUT /mixxosd HTTP/1.1\r\n{}{headers}\r\n", authorization()).as_bytes(),
+                format!(
+                    "PUT /mixxx-osd HTTP/1.1\r\n{}{headers}\r\n",
+                    authorization()
+                )
+                .as_bytes(),
             )
             .await
             .unwrap();

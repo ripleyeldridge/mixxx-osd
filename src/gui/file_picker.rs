@@ -84,7 +84,7 @@ mod tests {
             let mut random = [0; 8];
             getrandom::fill(&mut random).unwrap();
             let directory = std::env::temp_dir().join(format!(
-                "mixxosd-picker-{:016x}",
+                "mixxx-osd-picker-{:016x}",
                 u64::from_le_bytes(random)
             ));
             fs::create_dir(&directory).unwrap();

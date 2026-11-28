@@ -32,7 +32,7 @@ impl ReceiverConfig {
         }
         Ok(Self {
             address: ([127, 0, 0, 1], 18765).into(),
-            mount: "/mixxosd".into(),
+            mount: "/mixxx-osd".into(),
             header_timeout: Duration::from_secs(10),
             source_idle_timeout: Duration::from_secs(30),
             authorization: STANDARD.encode(format!("source:{password}")),
@@ -221,12 +221,12 @@ impl Receiver {
 
 async fn respond(socket: &mut TcpStream, status: &str, body: &str) -> io::Result<()> {
     let challenge = if status.starts_with("401") {
-        "WWW-Authenticate: Basic realm=\"mixxosd\"\r\n"
+        "WWW-Authenticate: Basic realm=\"mixxx-osd\"\r\n"
     } else {
         ""
     };
     let response = format!(
-        "HTTP/1.0 {status}\r\nServer: mixxosd\r\n{challenge}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.0 {status}\r\nServer: mixxx-osd\r\n{challenge}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     timeout(
@@ -275,7 +275,7 @@ async fn handle(socket: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
                 }
                 reader
                     .get_mut()
-                    .write_all(b"HTTP/1.0 200 OK\r\nServer: mixxosd\r\n\r\n")
+                    .write_all(b"HTTP/1.0 200 OK\r\nServer: mixxx-osd\r\n\r\n")
                     .await
             })
             .await??;
@@ -298,7 +298,7 @@ async fn handle(socket: TcpStream, shared: Arc<Shared>) -> io::Result<()> {
                 None
             };
             let body = serde_json::json!({
-                "icestats": { "server_id": "mixxosd", "source": source }
+                "icestats": { "server_id": "mixxx-osd", "source": source }
             })
             .to_string();
             respond(reader.get_mut(), "200 OK", &body).await

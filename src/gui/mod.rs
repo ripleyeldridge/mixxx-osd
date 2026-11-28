@@ -5,6 +5,7 @@ mod window;
 use crate::{
     media::{PlaybackState, Player},
     options::Options,
+    preferences::PreferencesStore,
     receiver::{InputStatus, ReceiverSnapshot},
 };
 use egui::{Color32, FontId, Pos2, Rect, Vec2};
@@ -43,11 +44,13 @@ pub fn run(options: Options, updates: watch::Receiver<ReceiverSnapshot>) -> Resu
             let _ = proxy.send_event(UserEvent::Quit);
         }
     });
-    let mut app = App::new(options, updates);
+    let preferences = PreferencesStore::open().map_err(|error| error.to_string())?;
+    let mut app = App::new(options, updates, preferences);
     let result = event_loop
         .run_app(&mut app)
         .map_err(|error| error.to_string());
     signal.abort();
+    app.preferences.remember(&app.branding, &app.path);
     app.file_picker.take();
     // Free output and its mpv renderer before the control/display resources.
     app.output.take();
@@ -57,6 +60,7 @@ pub fn run(options: Options, updates: watch::Receiver<ReceiverSnapshot>) -> Resu
 }
 
 struct App {
+    preferences: PreferencesStore,
     file_picker: Option<VideoPicker>,
     output: Option<Output>,
     control: Option<GlWindow>,
@@ -76,25 +80,34 @@ struct App {
 }
 
 impl App {
-    fn new(options: Options, updates: watch::Receiver<ReceiverSnapshot>) -> Self {
+    fn new(
+        options: Options,
+        updates: watch::Receiver<ReceiverSnapshot>,
+        mut preferences: PreferencesStore,
+    ) -> Self {
+        let path = options
+            .video
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| preferences.current().video_path.clone());
+        let branding = preferences.current().club_night.clone();
+        let error = preferences.take_warning();
+        preferences.remember(&branding, &path);
         Self {
+            preferences,
             file_picker: None,
             output: None,
             control: None,
             windowed: options.windowed,
-            path: options
-                .video
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            path,
             options,
             updates,
             monitors: Vec::new(),
             selected: None,
-            branding: "Club night".into(),
+            branding,
             blackout: false,
             branding_only: false,
-            error: None,
+            error,
             fatal: None,
             next_frame: Instant::now(),
             next_topology: Instant::now(),
@@ -106,7 +119,10 @@ impl App {
         if let Some(result) = result {
             self.file_picker.take();
             match result.and_then(|selected| apply_selection(&mut self.path, selected)) {
-                Ok(true) => self.error = None,
+                Ok(true) => {
+                    self.error = None;
+                    self.preferences.remember(&self.branding, &self.path);
+                }
                 Ok(false) => {}
                 Err(error) => self.error = Some(error),
             }
@@ -137,7 +153,7 @@ impl App {
             .as_ref()
             .ok_or("Control window is not ready.")?;
         let attributes = Window::default_attributes()
-            .with_title("mixxosd — Output")
+            .with_title("mixxx-osd — Output")
             .with_inner_size(LogicalSize::new(960.0, 540.0))
             .with_decorations(self.windowed)
             .with_active(false)
@@ -205,7 +221,7 @@ impl App {
         control.make_current()?;
         control.egui.run(&control.window, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                ui.heading("mixxosd");
+                ui.heading("mixxx-osd");
                 ui.label("Local Mixxx visuals · all video audio is disabled");
                 ui.separator();
                 ui.label(format!("Mixxx: {:?}", snapshot.status));
@@ -350,6 +366,7 @@ impl App {
         if quit {
             event_loop.exit();
         }
+        self.preferences.remember(&self.branding, &self.path);
         Ok(())
     }
 
@@ -387,7 +404,7 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let attributes = Window::default_attributes()
-            .with_title("mixxosd — Controls")
+            .with_title("mixxx-osd — Controls")
             .with_inner_size(LogicalSize::new(720.0, 550.0))
             .with_visible(false);
         match GlWindow::new(event_loop, attributes, None) {
@@ -489,6 +506,9 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_file_picker();
+        if let Some(error) = self.preferences.take_error() {
+            self.error = Some(error);
+        }
         let now = Instant::now();
         if now >= self.next_topology {
             self.refresh_monitors(event_loop);
@@ -507,6 +527,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.preferences.remember(&self.branding, &self.path);
         self.file_picker.take();
         self.stop_output();
         self.control.take();
@@ -784,5 +805,51 @@ mod tests {
         assert_eq!(video_size(640, 360), [640, 360]);
         assert_eq!(video_size(1080, 1920), [608, 1080]);
         assert_eq!(video_size(0, 0), [1, 1]);
+    }
+
+    #[test]
+    fn restores_fields_without_starting_output_and_explicit_video_overrides_saved_path() {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "mixxx-osd-gui-settings-{:016x}",
+            u64::from_le_bytes(random)
+        ));
+        let path = directory.join("settings.json");
+        {
+            let mut store = PreferencesStore::at(path.clone()).unwrap();
+            store.remember("Retrowave", "/videos/remembered.mp4");
+        }
+        let (_, updates) = watch::channel(ReceiverSnapshot::default());
+        {
+            let app = App::new(
+                Options::default(),
+                updates.clone(),
+                PreferencesStore::at(path.clone()).unwrap(),
+            );
+            assert_eq!(app.branding, "Retrowave");
+            assert_eq!(app.path, "/videos/remembered.mp4");
+            assert!(app.output.is_none());
+            assert!(app.selected.is_none());
+        }
+        {
+            let options = Options {
+                gui: true,
+                video: Some("/videos/override.mp4".into()),
+                ..Options::default()
+            };
+            let app = App::new(
+                options,
+                updates,
+                PreferencesStore::at(path.clone()).unwrap(),
+            );
+            assert_eq!(app.branding, "Retrowave");
+            assert_eq!(app.path, "/videos/override.mp4");
+            assert!(app.output.is_none());
+        }
+        let store = PreferencesStore::at(path).unwrap();
+        assert_eq!(store.current().video_path, "/videos/override.mp4");
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
