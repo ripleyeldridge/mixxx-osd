@@ -1,20 +1,23 @@
 //! Embedded video. Normal mpv commands/events live on a worker; rendering stays
 //! on the creating GL thread. No mpv process or audio device is opened.
 mod ffi;
+mod transport;
+pub use transport::MediaTelemetry;
+use transport::run as worker;
 
 use ffi::{Api, OpenGlFbo, OpenGlInit, RenderParam};
 use glutin::display::{Display, GlDisplay};
 use std::{
+    cell::Cell,
     ffi::{CStr, CString, c_char, c_void},
     marker::PhantomData,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::NonNull,
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, SyncSender},
     },
     thread::JoinHandle,
 };
@@ -33,10 +36,24 @@ pub enum PlaybackState {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransportAdjustment {
+    pub generation: u64,
+    pub seek_seconds: Option<f64>,
+    pub speed: f64,
+    pub paused: bool,
+    pub looping: bool,
+}
+
 enum Command {
-    Load(PathBuf),
+    Load {
+        path: PathBuf,
+        generation: u64,
+        follow: bool,
+    },
     Pause(bool),
-    Stop,
+    Stop(u64),
+    Adjust(TransportAdjustment),
 }
 
 struct Core {
@@ -51,6 +68,10 @@ unsafe impl Sync for Core {}
 
 impl Core {
     fn new() -> Result<Arc<Self>, String> {
+        Self::with_output("libmpv")
+    }
+
+    fn with_output(output: &str) -> Result<Arc<Self>, String> {
         let api = Arc::new(Api::load()?);
         // SAFETY: the no-argument ABI function is loaded from libmpv.
         if unsafe { (api.mpv_client_api_version)() } >> 16 != 2 {
@@ -77,8 +98,9 @@ impl Core {
             ("demuxer", "lavf"),
             ("demuxer-lavf-o", "protocol_whitelist=file"),
             ("osd-level", "0"),
-            ("vo", "libmpv"),
+            ("vo", output),
             ("idle", "yes"),
+            ("keep-open", "yes"),
             ("loop-file", "inf"),
             // Start conservatively; GPU decoding requires driver qualification.
             ("hwdec", "no"),
@@ -94,10 +116,19 @@ impl Core {
         }
         // SAFETY: all options are set before initializing the live handle.
         core.check(unsafe { (core.api.mpv_initialize)(core.handle.as_ptr()) })?;
-        // SAFETY: MPV_FORMAT_FLAG (3) delivers an int for the pause property.
-        core.check(unsafe {
-            (core.api.mpv_observe_property)(core.handle.as_ptr(), 0, c"pause".as_ptr(), 3)
-        })?;
+        for (name, format) in [
+            (c"pause", 3),
+            (c"seeking", 3),
+            (c"eof-reached", 3),
+            (c"time-pos", 5),
+            (c"duration", 5),
+            (c"speed", 5),
+        ] {
+            // SAFETY: FLAG (3) delivers an int; DOUBLE (5) delivers a double.
+            core.check(unsafe {
+                (core.api.mpv_observe_property)(core.handle.as_ptr(), 0, name.as_ptr(), format)
+            })?;
+        }
         Ok(core)
     }
 
@@ -119,10 +150,9 @@ impl Core {
     fn command(&self, arguments: &[CString]) -> Result<(), String> {
         let mut pointers: Vec<_> = arguments.iter().map(|arg| arg.as_ptr()).collect();
         pointers.push(std::ptr::null());
-        // SAFETY: the argument list is NULL-terminated; mpv copies async arguments.
-        self.check(unsafe {
-            (self.api.mpv_command_async)(self.handle.as_ptr(), 1, pointers.as_ptr())
-        })
+        // SAFETY: arguments live through this call. Runtime calls happen only on
+        // the control worker, never on or awaited by the GL rendering thread.
+        self.check(unsafe { (self.api.mpv_command)(self.handle.as_ptr(), pointers.as_ptr()) })
     }
 }
 
@@ -221,6 +251,8 @@ pub struct Player {
     renderer: Option<RenderContext>,
     commands: SyncSender<Command>,
     state: watch::Receiver<PlaybackState>,
+    telemetry: watch::Receiver<MediaTelemetry>,
+    generation: Cell<u64>,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -234,18 +266,25 @@ impl Player {
     pub unsafe fn new(display: &Display) -> Result<Self, String> {
         let core = Core::new()?;
         let renderer = RenderContext::new(core.clone(), display)?;
+        Self::with_renderer(core, Some(renderer))
+    }
+
+    fn with_renderer(core: Arc<Core>, renderer: Option<RenderContext>) -> Result<Self, String> {
         let (commands, received) = mpsc::sync_channel(8);
         let (updates, state) = watch::channel(PlaybackState::Idle);
+        let (observations, telemetry) = watch::channel(MediaTelemetry::default());
         let shutdown = Arc::new(AtomicBool::new(false));
         let stopped = shutdown.clone();
         let worker = std::thread::Builder::new()
             .name("mixxx-osd-mpv".into())
-            .spawn(move || worker(core, received, updates, stopped))
+            .spawn(move || worker(core, received, updates, observations, stopped))
             .map_err(|error| error.to_string())?;
         Ok(Self {
-            renderer: Some(renderer),
+            renderer,
             commands,
             state,
+            telemetry,
+            generation: Cell::new(0),
             shutdown,
             worker: Some(worker),
         })
@@ -256,14 +295,48 @@ impl Player {
     }
 
     pub fn load(&self, path: &Path) -> Result<(), String> {
-        self.send(Command::Load(validate_video(path)?))
+        self.load_for_follow(path, false)
+    }
+
+    pub fn load_for_follow(&self, path: &Path, follow: bool) -> Result<(), String> {
+        let path = validate_video(path)?;
+        let generation = self.generation.get().wrapping_add(1);
+        self.send(Command::Load {
+            path,
+            generation,
+            follow,
+        })?;
+        self.generation.set(generation);
+        Ok(())
+    }
+
+    pub fn telemetry(&self) -> MediaTelemetry {
+        self.telemetry.borrow().clone()
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    pub fn adjust(&self, adjustment: TransportAdjustment) -> Result<(), String> {
+        if !adjustment.speed.is_finite()
+            || !(0.05..=8.0).contains(&adjustment.speed)
+            || adjustment
+                .seek_seconds
+                .is_some_and(|time| !time.is_finite() || !(0.0..=172_800.0).contains(&time))
+        {
+            return Err("invalid video synchronization adjustment".into());
+        }
+        self.send(Command::Adjust(adjustment))
     }
 
     pub fn pause(&self, paused: bool) -> Result<(), String> {
         self.send(Command::Pause(paused))
     }
     pub fn stop(&self) -> Result<(), String> {
-        self.send(Command::Stop)
+        let generation = self.generation.get().wrapping_add(1);
+        self.send(Command::Stop(generation))?;
+        self.generation.set(generation);
+        Ok(())
     }
 
     fn send(&self, command: Command) -> Result<(), String> {
@@ -331,98 +404,6 @@ impl Drop for Player {
     }
 }
 
-fn worker(
-    core: Arc<Core>,
-    commands: Receiver<Command>,
-    state: watch::Sender<PlaybackState>,
-    shutdown: Arc<AtomicBool>,
-) {
-    let mut paused = false;
-    let mut loaded = false;
-    while !shutdown.load(Ordering::Acquire) {
-        while let Ok(command) = commands.try_recv() {
-            let (arguments, next_state) = match command {
-                Command::Load(path) => {
-                    loaded = false;
-                    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
-                        state.send_replace(PlaybackState::Failed("video path contains NUL".into()));
-                        continue;
-                    };
-                    (
-                        vec![c"loadfile".to_owned(), path, c"replace".to_owned()],
-                        PlaybackState::Loading,
-                    )
-                }
-                Command::Pause(paused) => (
-                    vec![
-                        c"set".to_owned(),
-                        c"pause".to_owned(),
-                        if paused { c"yes" } else { c"no" }.to_owned(),
-                    ],
-                    state.borrow().clone(),
-                ),
-                Command::Stop => {
-                    loaded = false;
-                    (vec![c"stop".to_owned()], PlaybackState::Idle)
-                }
-            };
-            match core.command(&arguments) {
-                Ok(()) => {
-                    state.send_replace(next_state);
-                }
-                Err(error) => {
-                    state.send_replace(PlaybackState::Failed(error));
-                }
-            }
-        }
-        // SAFETY: this worker exclusively consumes events for its live handle.
-        let event = unsafe { &*(core.api.mpv_wait_event)(core.handle.as_ptr(), 0.01) };
-        match event.id {
-            1 => break, // MPV_EVENT_SHUTDOWN
-            5 if event.error < 0 => {
-                state.send_replace(PlaybackState::Failed(core.error(event.error)));
-            }
-            7 if !event.data.is_null() => {
-                loaded = false;
-                // SAFETY: END_FILE data has this layout and lives until wait_event.
-                let end = unsafe { &*event.data.cast::<ffi::EndFile>() };
-                if end.error < 0 {
-                    state.send_replace(PlaybackState::Failed(core.error(end.error)));
-                } else if end.reason == 2 {
-                    state.send_replace(PlaybackState::Idle);
-                }
-            }
-            8 => {
-                // MPV_EVENT_FILE_LOADED
-                loaded = true;
-                state.send_replace(if paused {
-                    PlaybackState::Paused
-                } else {
-                    PlaybackState::Playing
-                });
-                eprintln!("Video loaded (audio disabled).");
-            }
-            22 if !event.data.is_null() => {
-                // SAFETY: PROPERTY_CHANGE data and the flag it points to are
-                // valid until the next wait_event on this handle.
-                let property = unsafe { &*event.data.cast::<ffi::Property>() };
-                if property.format == 3 && !property.data.is_null() {
-                    paused = unsafe { *property.data.cast::<i32>() } != 0;
-                    if loaded {
-                        state.send_replace(if paused {
-                            PlaybackState::Paused
-                        } else {
-                            PlaybackState::Playing
-                        });
-                        eprintln!("Video {}.", if paused { "paused" } else { "resumed" });
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 pub fn validate_video(path: &Path) -> Result<PathBuf, String> {
     let path = path
         .canonicalize()
@@ -452,5 +433,214 @@ mod tests {
         assert!(validate_video(Path::new("https://example.org/video.mp4")).is_err());
         assert!(validate_video(Path::new("/nonexistent/mixxx-osd.mp4")).is_err());
         assert!(validate_video(&std::env::temp_dir()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires installed libmpv.so.2 and ffmpeg; opens no audio or graphical output"]
+    fn native_mpv_follow_transport_seeks_pauses_changes_speed_and_recovers_from_eof() {
+        use std::time::{Duration, Instant};
+        struct Directory(PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "mixxx-osd-transport-{:016x}",
+            u64::from_le_bytes(random)
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let path = directory.0.join("clip.mp4");
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-n",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=64x64:r=25",
+                    "-t",
+                    "6",
+                    "-an",
+                    "-c:v",
+                    "mpeg4",
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let player = Player::with_renderer(Core::with_output("null").unwrap(), None).unwrap();
+        fn wait(player: &Player, predicate: impl Fn(&MediaTelemetry) -> bool) -> MediaTelemetry {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let telemetry = player.telemetry();
+                assert!(telemetry.error.is_none(), "{:?}", telemetry.error);
+                if predicate(&telemetry) {
+                    return telemetry;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "transport timeout: {telemetry:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        player.load_for_follow(&path, true).unwrap();
+        wait(&player, |media| {
+            media.loaded && media.paused && media.duration_seconds.is_some()
+        });
+        let generation = player.generation();
+        player
+            .adjust(TransportAdjustment {
+                generation,
+                seek_seconds: Some(2.0),
+                speed: 1.25,
+                paused: true,
+                looping: false,
+            })
+            .unwrap();
+        wait(&player, |media| {
+            media.paused
+                && !media.seeking
+                && media
+                    .position_seconds
+                    .is_some_and(|p| (p - 2.0).abs() < 0.1)
+        });
+        player
+            .adjust(TransportAdjustment {
+                generation,
+                seek_seconds: None,
+                speed: 1.25,
+                paused: false,
+                looping: false,
+            })
+            .unwrap();
+        wait(&player, |media| {
+            !media.paused && (media.speed - 1.25).abs() < 0.001
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        player
+            .adjust(TransportAdjustment {
+                generation: generation - 1,
+                seek_seconds: Some(0.0),
+                speed: 1.0,
+                paused: true,
+                looping: true,
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let media = player.telemetry();
+        assert!(!media.paused);
+        assert!(media.position_at(Instant::now()).unwrap() > 2.2);
+        player
+            .adjust(TransportAdjustment {
+                generation,
+                seek_seconds: Some(5.9),
+                speed: 1.0,
+                paused: false,
+                looping: false,
+            })
+            .unwrap();
+        wait(&player, |media| media.eof);
+        player
+            .adjust(TransportAdjustment {
+                generation,
+                seek_seconds: Some(0.5),
+                speed: 1.0,
+                paused: true,
+                looping: false,
+            })
+            .unwrap();
+        wait(&player, |media| {
+            media.loaded
+                && media.paused
+                && !media.seeking
+                && media
+                    .position_seconds
+                    .is_some_and(|p| (p - 0.5).abs() < 0.1)
+        });
+
+        // Exercise the actual controller against the real mpv clock, not just
+        // isolated transport commands. Only the deck timing source is simulated.
+        use crate::{
+            position::{DeckPosition, PositionSnapshot},
+            synchronization::{FollowConfig, FollowController, FollowStatus},
+        };
+        let mut follow = FollowController::default();
+        let config = FollowConfig {
+            enabled: true,
+            ..FollowConfig::default()
+        };
+        let mut sequence = 0;
+        let mut drive = |base: f64, playing: bool, rate: i32, run_for: Duration| {
+            let start = Instant::now();
+            let mut last = PositionSnapshot::default();
+            while start.elapsed() < run_for {
+                let now = Instant::now();
+                sequence += 1;
+                let position = base
+                    + if playing {
+                        start.elapsed().as_secs_f64() * f64::from(rate) / 10_000.0
+                    } else {
+                        0.0
+                    };
+                last.decks[0] = Some(DeckPosition {
+                    deck: 1,
+                    session: 1,
+                    sequence,
+                    loaded: true,
+                    playing,
+                    position_ms: (position * 1000.0).round() as i64,
+                    duration_ms: 6000,
+                    rate_x10000: rate,
+                    contribution: Some(10_000),
+                    stale: false,
+                    received_at: now,
+                });
+                let decision = follow.step(config, &last, &player.telemetry(), generation, now);
+                if let Some(action) = decision.adjustment {
+                    player.adjust(action).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let expected = base
+                + if playing {
+                    start.elapsed().as_secs_f64() * f64::from(rate) / 10_000.0
+                } else {
+                    0.0
+                };
+            let observed = player.telemetry().position_at(Instant::now()).unwrap();
+            assert!(
+                (expected - observed).abs() < 0.2,
+                "closed-loop drift: expected {expected}, observed {observed}"
+            );
+            last
+        };
+        drive(1.0, true, 11_000, Duration::from_millis(1200));
+        let paused = drive(2.4, false, 10_000, Duration::from_millis(700));
+        assert!(player.telemetry().paused);
+        assert_eq!(paused.decks[0].as_ref().unwrap().position_ms, 2400);
+        drive(0.75, false, 10_000, Duration::from_millis(700)); // Cue while paused.
+        let last = drive(1.0, true, 10_000, Duration::from_millis(700));
+        std::thread::sleep(crate::position::STALE_AFTER);
+        let decision = follow.step(
+            config,
+            &last,
+            &player.telemetry(),
+            generation,
+            Instant::now(),
+        );
+        assert_eq!(decision.status, FollowStatus::Stale);
+        assert!(!decision.show_video);
+        if let Some(action) = decision.adjustment {
+            player.adjust(action).unwrap();
+        }
+        wait(&player, |media| media.paused);
     }
 }

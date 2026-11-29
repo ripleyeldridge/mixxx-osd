@@ -1,4 +1,5 @@
 use crate::metadata::TrackMetadata;
+use crate::position::PositionSnapshot;
 use crate::protocol::{
     http::{Request, invalid, read_line, read_request},
     ogg::OggReader,
@@ -21,6 +22,23 @@ pub struct ReceiverConfig {
     pub header_timeout: Duration,
     pub source_idle_timeout: Duration,
     authorization: String,
+}
+
+#[derive(Clone)]
+pub struct PositionPublisher {
+    state: watch::Sender<ReceiverSnapshot>,
+}
+
+impl PositionPublisher {
+    pub(crate) fn publish(&self, position: PositionSnapshot) {
+        self.state.send_if_modified(|state| {
+            if state.position == position {
+                return false;
+            }
+            state.position = position;
+            true
+        });
+    }
 }
 
 impl ReceiverConfig {
@@ -84,6 +102,7 @@ pub struct ReceiverSnapshot {
     pub session: u64,
     pub metadata: Option<TrackMetadata>,
     pub origin: Option<MetadataOrigin>,
+    pub position: PositionSnapshot,
 }
 
 struct Shared {
@@ -186,6 +205,12 @@ impl Receiver {
 
     pub fn subscribe(&self) -> watch::Receiver<ReceiverSnapshot> {
         self.shared.state.subscribe()
+    }
+
+    pub fn position_publisher(&self) -> PositionPublisher {
+        PositionPublisher {
+            state: self.shared.state.clone(),
+        }
     }
 
     /// Closing the supplied future cancels all connections and drops source guards.

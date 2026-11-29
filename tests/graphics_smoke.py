@@ -9,6 +9,7 @@ import re
 import secrets
 import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -18,12 +19,24 @@ import time
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--x11", action="store_true")
+    parser.add_argument("--sync-midi", action="store_true", help="also start the optional MIDI timing input")
+    parser.add_argument("--follow", action="store_true", help="test real windowed following with synthetic ALSA reports (requires aplaymidi)")
+    parser.add_argument("--follow-auto", action="store_true", help="also verify automatic deck 1 -> deck 2 handover")
+    parser.add_argument("--deck-mix", action="store_true", help="test advert -> deck 2 -> deck 3 -> advert using independent players")
+    parser.add_argument("--missing-advert", action="store_true", help="with --deck-mix, verify missing advert does not stop deck rendering")
     parser.add_argument("--capture", action="store_true", help="also capture X11 windows with ImageMagick")
     parser.add_argument("--interactive", action="store_true",
                         help="also inject X11 input (requires --x11 and a compositor allowing activation)")
     args = parser.parse_args()
+    if args.missing_advert and not args.deck_mix:
+        parser.error("--missing-advert requires --deck-mix")
+    if args.deck_mix and (args.follow or args.follow_auto or args.interactive):
+        parser.error("--deck-mix cannot be combined with follow or interactive input tests")
+    args.follow = args.follow or args.follow_auto
     if (args.interactive or args.capture) and not args.x11:
         parser.error("--interactive and --capture require --x11")
+    if args.follow and args.interactive:
+        parser.error("manual-control input tests cannot run while following owns pause")
     root = Path(__file__).resolve().parent.parent
     subprocess.run(["cargo", "build", "--locked", "--manifest-path", str(root / "Cargo.toml")], check=True)
     captures = root / "target/gui-smoke"
@@ -34,8 +47,15 @@ def main():
         subprocess.run([
             "ffmpeg", "-n", "-hide_banner", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
-            "-t", "2", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip),
+            "-t", "8" if args.follow or args.deck_mix else "2", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip),
         ], check=True)
+        deck_clip = Path(directory) / "deck.mp4"
+        if args.deck_mix:
+            subprocess.run([
+                "ffmpeg", "-n", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=blue:size=640x360:rate=30",
+                "-t", "8", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(deck_clip),
+            ], check=True)
         os.environ["MIXXX_OSD_PASSWORD"] = secrets.token_hex(24)
         environment = os.environ.copy()
         environment["MIXXX_OSD_PORT"] = "0"
@@ -43,8 +63,12 @@ def main():
         if args.x11:
             environment.pop("WAYLAND_DISPLAY", None)
             environment.pop("WAYLAND_SOCKET", None)
+        advert = Path(directory) / "missing-advert.mp4" if args.missing_advert else clip
         app = subprocess.Popen([
-            str(root / "target/debug/mixxx-osd"), "--gui", "--windowed", "--video", str(clip),
+            str(root / "target/debug/mixxx-osd"), "--gui", "--windowed", "--video", str(advert),
+            *(["--sync-midi"] if args.sync_midi else []),
+            *(["--follow-auto"] if args.follow_auto else ["--follow-deck", "1"] if args.follow else []),
+            *(["--deck-video", "2", str(deck_clip), "--deck-video", "3", str(clip)] if args.deck_mix else []),
         ], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         logs = []
         reader = threading.Thread(target=lambda: logs.extend(app.stderr), daemon=True)
@@ -77,8 +101,99 @@ def main():
             xdo("click", "1")
             time.sleep(0.4)
 
+        def exercise_follow():
+            address = re.search(r"Position bridge: .* at ALSA (\d+:\d+)\.", "".join(logs))
+            assert address, "virtual position port was not created"
+
+            def vlq(value):
+                encoded = [value & 127]
+                value >>= 7
+                while value:
+                    encoded.insert(0, (value & 127) | 128)
+                    value >>= 7
+                return bytes(encoded)
+
+            def packet(sequence, position_ms, playing, deck=1, contribution=10000, loaded=True):
+                data = [0xf0, 0x7d, 77, 88, 79, 83, 68, 2, deck, (1 if loaded else 0) | (2 if playing else 0)]
+                for value, count in [(123, 4), (sequence, 4), (position_ms * 2, 5),
+                                     (8000 if loaded else 0, 5), (20000, 4), (contribution, 2)]:
+                    for _ in range(count):
+                        data.append(value & 127)
+                        value >>= 7
+                data.extend([sum(data[1:]) & 127, 0xf7])
+                return bytes(data)
+
+            reports = (
+                [(1000, False)] * 10
+                + [(1000 + i * 50, True) for i in range(20)]
+                + [(2500, False)] * 10
+                + [(500 + i * 50, True) for i in range(20)]
+            )
+            track = bytearray(b"\x00\xff\x51\x03\x07\xa1\x20")
+            if args.deck_mix:
+                reports = [(500 + (index % 80) * 50, True) for index in range(180)]
+            for index, (position, playing) in enumerate(reports):
+                if args.deck_mix:
+                    # 1 is audio-only; 2 and 3 have separately assigned players.
+                    if index < 20:
+                        weights = [10000, 0, 0]
+                    elif index < 40:
+                        weight = (index - 20) * 500
+                        weights = [10000 - weight, weight, 0]
+                    elif index < 60:
+                        weights = [0, 10000, 0]
+                    elif index < 80:
+                        weight = (index - 60) * 500
+                        weights = [0, 10000 - weight, weight]
+                    elif index < 100:
+                        weights = [0, 0, 10000]
+                    elif index < 120:
+                        weight = (index - 100) * 500
+                        weights = [weight, 0, 10000 - weight]
+                    else:
+                        # Unload disarms both clips, then keep audio-only deck 2 audible.
+                        weights = [0, 10000, 0]
+                    for deck, weight in enumerate(weights, 1):
+                        loaded = not (120 <= index < 140 and deck in (2, 3))
+                        message = packet(index + 1, position if loaded else 0,
+                                         loaded, deck, weight, loaded)
+                        track.extend(vlq(100 if deck == 1 and index else 0))
+                        track.extend(b"\xf0" + vlq(len(message) - 1) + message[1:])
+                    continue
+                handover = args.follow_auto and index >= 40
+                message = packet(index + 1, position, playing, contribution=0 if handover else 10000)
+                track.extend(vlq(0 if index == 0 else 100))
+                track.extend(b"\xf0" + vlq(len(message) - 1) + message[1:])
+                if handover:
+                    message = packet(index + 1, position + 1000, playing, deck=2)
+                    track.extend(b"\x00\xf0" + vlq(len(message) - 1) + message[1:])
+            track.extend(b"\x00\xff\x2f\x00")
+            midi = Path(directory) / "position-test.mid"
+            midi.write_bytes(
+                b"MThd" + struct.pack(">IHHH", 6, 0, 1, 1000)
+                + b"MTrk" + struct.pack(">I", len(track)) + track
+            )
+            subprocess.run(["aplaymidi", "-p", address.group(1), str(midi)], check=True, timeout=15)
+            if args.deck_mix:
+                wait_for(lambda: any("Deck blend StaleTiming." in line for line in logs),
+                         "stale timing returns to advert")
+                assert sum("Deck video frame rendered" in line for line in logs) == 2, "independent deck renderers did not both produce frames"
+                blend = [line.strip() for line in logs if "Deck blend " in line]
+                assert "Deck blend Mixing." in blend, "assigned videos never entered the mix"
+                assert "Deck blend Advert." in blend, "audio-only/unloaded decks did not return to advert"
+                assert not any("failed:" in line or "VideoError" in line for line in logs), "native layer error"
+                return
+            wait_for(lambda: any("Video follow Stale" in line for line in logs), "stale input holds video")
+            assert sum("Video resumed." in line for line in logs) >= 2, "video did not resume with the deck"
+            assert sum("Video paused." in line for line in logs) >= 2, "video did not pause/hold with the deck"
+            assert any("Video follow Following" in line for line in logs), "video never followed the deck"
+            assert not any("Video follow VideoError" in line for line in logs), "native follow error"
+            if args.follow_auto:
+                assert any("Video follow Following (deck Some(2))" in line for line in logs), "Auto did not hand over to deck 2"
+
         try:
-            wait_for(lambda: any("Video frame rendered" in line for line in logs), "video frame")
+            marker = "Deck video frame rendered" if args.missing_advert else "Video frame rendered"
+            wait_for(lambda: any(marker in line for line in logs), "video frame")
             match = re.search(r"Listening on 127\.0\.0\.1:(\d+)", "".join(logs))
             assert match
             port = int(match.group(1))
@@ -97,7 +212,10 @@ def main():
                     "Authorization: Basic " + auth + "\r\n\r\n"
                 ).encode())
                 assert b"200 OK" in update.recv(4096)
-            time.sleep(5)  # More than two clip lengths, exercising the loop.
+            if args.follow or args.deck_mix:
+                exercise_follow()
+            else:
+                time.sleep(5)  # More than two clip lengths, exercising the loop.
             assert app.poll() is None
 
             if args.x11:
@@ -142,9 +260,16 @@ def main():
             settings = json.loads(
                 (Path(directory) / "config/mixxx-osd/settings.json").read_text()
             )
-            assert settings["video_path"] == str(clip), "Last video path was not saved"
+            assert settings["video_path"] == str(advert), "Last video path was not saved"
             assert settings["club_night"] == "Club night", "Club-night preference was not saved"
+            if args.deck_mix:
+                assert settings["deck_videos"][1]["video_path"] == str(deck_clip)
+                assert settings["deck_videos"][2]["video_path"] == str(clip)
+                assert all("active" not in deck for deck in settings["deck_videos"])
+                print("PASS: three native players; advert/deck handovers, unload/disarm, stale fallback and draft persistence.")
             print("PASS: native video/metadata smoke test, loop and clean shutdown.")
+            if args.follow:
+                print("PASS: ALSA timing -> GUI controller -> real libmpv pause/play/cue/stale handling.")
             if args.x11:
                 print("X11 playback and a resize request tested.")
                 if args.capture or args.interactive:

@@ -86,7 +86,7 @@ api! {
     mpv_create: unsafe extern "C" fn() -> *mut c_void,
     mpv_set_option_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
     mpv_initialize: unsafe extern "C" fn(*mut c_void) -> c_int,
-    mpv_command_async: unsafe extern "C" fn(*mut c_void, u64, *const *const c_char) -> c_int,
+    mpv_command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
     mpv_observe_property: unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int,
     mpv_wait_event: unsafe extern "C" fn(*mut c_void, c_double) -> *const Event,
     mpv_error_string: unsafe extern "C" fn(c_int) -> *const c_char,

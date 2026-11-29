@@ -3,7 +3,10 @@
 pub mod gui;
 pub mod media;
 pub mod metadata;
+pub mod mixing;
 pub mod options;
+pub mod position;
 pub mod preferences;
 mod protocol;
 pub mod receiver;
+pub mod synchronization;

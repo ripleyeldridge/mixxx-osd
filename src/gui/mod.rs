@@ -1,16 +1,19 @@
 //! Two-window Linux output. The audience window never contains operator controls.
 mod file_picker;
+mod video_layer;
 mod window;
+use video_layer::{DeckLayer, VideoFrame};
 
 use crate::{
     media::{PlaybackState, Player},
+    mixing::{self, BlendController, BlendStatus, BlendWeights, ManualDeck},
     options::Options,
     preferences::PreferencesStore,
     receiver::{InputStatus, ReceiverSnapshot},
+    synchronization::{FollowConfig, FollowController, FollowDecision, FollowMode, FollowStatus},
 };
 use egui::{Color32, FontId, Pos2, Rect, Vec2};
 use file_picker::{VideoPicker, apply_selection};
-use glow::HasContext;
 use glutin::display::GetGlDisplay;
 use std::{
     path::Path,
@@ -33,6 +36,62 @@ enum UserEvent {
     Quit,
 }
 
+fn draw_position_status(ui: &mut egui::Ui, position: &crate::position::PositionSnapshot) {
+    use crate::position::PositionStatus;
+    if position.status == PositionStatus::Disabled {
+        ui.weak("Position tracking: off (experimental --sync-midi)");
+        return;
+    }
+    ui.separator();
+    ui.label(format!("Mixxx position · MIDI · {:?}", position.status));
+    if let Some(error) = &position.error {
+        ui.colored_label(Color32::LIGHT_RED, error);
+    }
+    if position.status == PositionStatus::Waiting {
+        ui.weak("Enable the mixxx-osd Position Sync controller mapping in Mixxx.");
+    }
+    for deck in position.decks.iter().flatten() {
+        if !deck.loaded {
+            ui.weak(format!(
+                "Deck {}: no track{}",
+                deck.deck,
+                if deck.stale { " · STALE" } else { "" }
+            ));
+            continue;
+        }
+        let label = format!(
+            "Deck {}: {} / {} · {} · nominal {:.3}×{}",
+            deck.deck,
+            source_time(deck.position_ms),
+            source_time(deck.duration_ms as i64),
+            if deck.playing { "playing" } else { "paused" },
+            f64::from(deck.rate_x10000) / 10_000.0,
+            if deck.stale {
+                " · STALE (last report)"
+            } else {
+                ""
+            }
+        );
+        if deck.stale {
+            ui.colored_label(Color32::YELLOW, label);
+        } else {
+            ui.label(label);
+        }
+    }
+    ui.weak("Reported deck positions; broadcast title and selected video are not automatically matched.");
+}
+
+fn source_time(milliseconds: i64) -> String {
+    let sign = if milliseconds < 0 { "-" } else { "" };
+    let ms = milliseconds.unsigned_abs();
+    format!(
+        "{sign}{:02}:{:02}.{:03}",
+        ms / 60_000,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
 /// Run on the main thread, inside an active multi-thread Tokio runtime.
 pub fn run(options: Options, updates: watch::Receiver<ReceiverSnapshot>) -> Result<(), String> {
     let event_loop = EventLoop::<UserEvent>::with_user_event()
@@ -50,7 +109,7 @@ pub fn run(options: Options, updates: watch::Receiver<ReceiverSnapshot>) -> Resu
         .run_app(&mut app)
         .map_err(|error| error.to_string());
     signal.abort();
-    app.preferences.remember(&app.branding, &app.path);
+    app.remember_preferences();
     app.file_picker.take();
     // Free output and its mpv renderer before the control/display resources.
     app.output.take();
@@ -59,7 +118,17 @@ pub fn run(options: Options, updates: watch::Receiver<ReceiverSnapshot>) -> Resu
     app.fatal.map_or(Ok(()), Err)
 }
 
+#[derive(Clone, Copy)]
+enum PickerTarget {
+    Main,
+    Deck(usize),
+}
+
 struct App {
+    deck_mix: bool,
+    decks: [ManualDeck; 4],
+    picker_target: PickerTarget,
+    follow: FollowConfig,
     preferences: PreferencesStore,
     file_picker: Option<VideoPicker>,
     output: Option<Output>,
@@ -91,9 +160,35 @@ impl App {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| preferences.current().video_path.clone());
         let branding = preferences.current().club_night.clone();
-        let error = preferences.take_warning();
+        let mut error = preferences.take_warning();
+        let mut decks = std::array::from_fn(|index| {
+            let mut settings = preferences.current().deck_videos[index].clone();
+            settings.offset_ms = settings.offset_ms.clamp(-600_000, 600_000);
+            ManualDeck::new(settings)
+        });
+        for (deck, path) in decks.iter_mut().zip(&options.deck_videos) {
+            if let Some(path) = path {
+                deck.settings.video_path = path.to_string_lossy().into_owned();
+                if let Err(message) = deck.assign() {
+                    error = Some(message);
+                }
+            }
+        }
         preferences.remember(&branding, &path);
+        let follow = FollowConfig {
+            enabled: options.follow_deck.is_some() || options.follow_auto,
+            mode: if options.follow_auto {
+                FollowMode::Auto
+            } else {
+                FollowMode::Deck(options.follow_deck.unwrap_or(1))
+            },
+            offset_ms: options.video_offset_ms.unwrap_or(0),
+        };
         Self {
+            deck_mix: options.deck_mix,
+            decks,
+            picker_target: PickerTarget::Main,
+            follow,
             preferences,
             file_picker: None,
             output: None,
@@ -114,14 +209,26 @@ impl App {
         }
     }
 
+    fn remember_preferences(&mut self) {
+        self.preferences.remember(&self.branding, &self.path);
+        self.preferences
+            .remember_decks(&std::array::from_fn(|index| {
+                self.decks[index].settings.clone()
+            }));
+    }
+
     fn poll_file_picker(&mut self) {
         let result = self.file_picker.as_mut().and_then(VideoPicker::try_result);
         if let Some(result) = result {
             self.file_picker.take();
-            match result.and_then(|selected| apply_selection(&mut self.path, selected)) {
+            let field = match self.picker_target {
+                PickerTarget::Main => &mut self.path,
+                PickerTarget::Deck(index) => &mut self.decks[index].settings.video_path,
+            };
+            match result.and_then(|selected| apply_selection(field, selected)) {
                 Ok(true) => {
                     self.error = None;
-                    self.preferences.remember(&self.branding, &self.path);
+                    self.remember_preferences();
                 }
                 Ok(false) => {}
                 Err(error) => self.error = Some(error),
@@ -169,6 +276,16 @@ impl App {
         // this exact context before dropping Player.
         let player = unsafe { Player::new(&graphics.config.display()) }?;
         let output = Output {
+            layers: std::array::from_fn(|_| None),
+            layer_errors: std::array::from_fn(|_| None),
+            blend: BlendController::default(),
+            weights: BlendWeights::default(),
+            blend_status: BlendStatus::default(),
+            follow_controller: FollowController::default(),
+            follow_decision: FollowDecision {
+                show_video: !self.follow.enabled,
+                ..FollowDecision::default()
+            },
             player: Some(player),
             frame: None,
             graphics,
@@ -184,11 +301,18 @@ impl App {
                 .player
                 .as_ref()
                 .unwrap()
-                .load(Path::new(&self.path))?;
+                .load_for_follow(Path::new(&self.path), self.follow.enabled && !self.deck_mix)
+                .or_else(|error| {
+                    if self.deck_mix {
+                        self.error = Some(error);
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                })?;
         }
         output.graphics.window.request_redraw();
         self.output = Some(output);
-        self.error = None;
         eprintln!("Audience output started.");
         Ok(())
     }
@@ -196,6 +320,49 @@ impl App {
     fn stop_output(&mut self) {
         if self.output.take().is_some() {
             eprintln!("Audience output stopped.");
+        }
+    }
+
+    fn drive_follow(&mut self, now: Instant) {
+        let positions = self.updates.borrow().position.clone();
+        for (deck, report) in self.decks.iter_mut().zip(&positions.decks) {
+            deck.refresh(report.as_ref(), now);
+        }
+        if let Some(output) = self.output.as_mut() {
+            let player = output.player.as_ref().unwrap();
+            let decision = output.follow_controller.step(
+                FollowConfig {
+                    enabled: self.follow.enabled && !self.deck_mix,
+                    ..self.follow
+                },
+                &positions,
+                &player.telemetry(),
+                player.generation(),
+                now,
+            );
+            if let Some(adjustment) = decision.adjustment {
+                if let Err(error) = player.adjust(adjustment) {
+                    output.follow_controller.resync();
+                    self.error = Some(error);
+                    output.follow_decision = FollowDecision {
+                        status: FollowStatus::VideoError,
+                        show_video: false,
+                        ..decision
+                    };
+                    return;
+                }
+            }
+            if (
+                output.follow_decision.status,
+                output.follow_decision.active_deck,
+            ) != (decision.status, decision.active_deck)
+            {
+                eprintln!(
+                    "Video follow {:?} (deck {:?}).",
+                    decision.status, decision.active_deck
+                );
+            }
+            output.follow_decision = decision;
         }
     }
 
@@ -211,9 +378,20 @@ impl App {
         let mut stop_output = false;
         let mut load = false;
         let mut browse = false;
+        let mut deck_browse = None;
         let mut pause = false;
         let mut stop_video = false;
         let mut quit = false;
+        let mut resync = false;
+        let follow_decision = self
+            .output
+            .as_ref()
+            .map(|output| output.follow_decision.clone());
+        let video_time = self
+            .output
+            .as_ref()
+            .and_then(|output| output.player.as_ref())
+            .and_then(|player| player.telemetry().position_at(Instant::now()));
         let control = self.control.as_mut().ok_or("Control window unavailable")?;
         if control.window.inner_size().width == 0 || control.window.inner_size().height == 0 {
             return Ok(());
@@ -221,6 +399,7 @@ impl App {
         control.make_current()?;
         control.egui.run(&control.window, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.heading("mixxx-osd");
                 ui.label("Local Mixxx visuals · all video audio is disabled");
                 ui.separator();
@@ -233,7 +412,7 @@ impl App {
                 ui.separator();
                 ui.label("Club-night name");
                 ui.text_edit_singleline(&mut self.branding);
-                ui.label("Local video file");
+                ui.label("Background / default advert video");
                 ui.horizontal(|ui| {
                     let width =
                         (ui.available_width() - 96.0 - ui.spacing().item_spacing.x).max(40.0);
@@ -267,7 +446,7 @@ impl App {
                             matches!(
                                 playback,
                                 Some(PlaybackState::Playing | PlaybackState::Paused)
-                            ),
+                            ) && (!self.follow.enabled || self.deck_mix),
                             egui::Button::new(if paused { "Resume" } else { "Pause" }),
                         )
                         .clicked();
@@ -314,14 +493,93 @@ impl App {
                     ui.checkbox(&mut self.branding_only, "Branding only");
                 });
                 ui.weak("Escape in the output window stops projection. Close controls to quit.");
+                draw_position_status(ui, &snapshot.position);
+                ui.separator();
+                ui.add_enabled_ui(self.options.sync_midi, |ui| {
+                    if ui.checkbox(&mut self.deck_mix, "Mix deck videos with default advert").changed() {
+                        self.follow.enabled = false;
+                    }
+                    for (index, deck) in self.decks.iter_mut().enumerate() {
+                        ui.push_id(index, |ui| {
+                            ui.label(format!("Deck {} video", index + 1));
+                            ui.text_edit_singleline(&mut deck.settings.video_path);
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(self.file_picker.is_none(), egui::Button::new("Browse…")).clicked() {
+                                    deck_browse = Some(index);
+                                }
+                                if ui.button("Assign / reload").clicked() {
+                                    match deck.assign() {
+                                        Ok(()) => { self.deck_mix = true; self.follow.enabled = false; self.error = None; }
+                                        Err(error) => self.error = Some(error),
+                                    }
+                                }
+                                if ui.button("Clear").clicked() { deck.clear(); }
+                                ui.add(egui::DragValue::new(&mut deck.settings.offset_ms)
+                                    .range(-600_000..=600_000).speed(10).suffix(" ms"));
+                            });
+                            if let Some(notice) = deck.notice { ui.weak(notice); }
+                            else if deck.active.is_some() { ui.weak("Assigned to current deck slot"); }
+                            else { ui.weak("Not assigned (saved path is only a draft)"); }
+                            if let Some(output) = &self.output {
+                                if let Some(layer) = &output.layers[index] {
+                                    ui.label(format!("{:?} · {}", layer.decision.status, layer.path));
+                                    if let Some(error) = &layer.error { ui.colored_label(Color32::LIGHT_RED, error); }
+                                }
+                                if let Some((_, error)) = &output.layer_errors[index] {
+                                    ui.colored_label(Color32::LIGHT_RED, error);
+                                }
+                            }
+                        });
+                    }
+                });
+                if self.deck_mix {
+                    if let Some(output) = &self.output {
+                        ui.label(format!("Blend: {:?} · advert {:.0}% · decks {:?}",
+                            output.blend_status, output.weights.advert * 100.0,
+                            output.weights.decks.map(|weight| (weight * 100.0).round() as u32)));
+                    }
+                }
+                ui.weak("Manual deck-slot assignments, not file identification. Clear/reassign after replacing a track; same-duration replacements cannot be detected.");
+                ui.add_enabled_ui(self.options.sync_midi && !self.deck_mix, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.follow.enabled, "Follow Mixxx");
+                        egui::ComboBox::from_id_salt("follow-deck")
+                            .selected_text(match self.follow.mode {
+                                FollowMode::Deck(id) => format!("Deck {id}"),
+                                FollowMode::Auto => "Auto (mixer estimate)".into(),
+                            }).show_ui(ui, |ui| {
+                                for id in 1..=4 {
+                                    ui.selectable_value(&mut self.follow.mode, FollowMode::Deck(id), format!("Deck {id}"));
+                                }
+                                ui.selectable_value(&mut self.follow.mode, FollowMode::Auto, "Auto (mixer estimate)");
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Video offset:");
+                        ui.add(egui::DragValue::new(&mut self.follow.offset_ms).range(-600_000..=600_000).speed(10).suffix(" ms"));
+                        resync = ui.add_enabled(self.follow.enabled && self.output.is_some(), egui::Button::new("Resync")).clicked();
+                    });
+                });
+                if let Some(decision) = &follow_decision {
+                    ui.label(format!("Follow: {:?} · active deck: {}",
+                        decision.status, decision.active_deck.map_or_else(|| "—".into(), |id| id.to_string())));
+                    if let Some(video) = video_time {
+                        ui.label(format!("Video: {:.3}s · target: {} · drift: {}",
+                            video,
+                            decision.target_seconds.map_or_else(|| "—".into(), |target| format!("{target:.3}s")),
+                            decision.drift_seconds.map_or_else(|| "—".into(), |drift| format!("{:+.0} ms", drift * 1000.0))));
+                    }
+                }
+                ui.weak("Positive offset advances video. Select the matching video yourself; Auto never changes files.");
                 if let Some(error) = &self.error {
                     ui.colored_label(Color32::LIGHT_RED, error);
                 }
                 ui.separator();
                 ui.weak(
-                    "Prototype: no saved profiles, preview or automatic video synchronisation.",
+                    "Prototype: no automatic video lookup, reverse/scratch sync or preview.",
                 );
                 quit = ui.button("Quit").clicked();
+                });
             });
         });
         control.clear();
@@ -332,7 +590,15 @@ impl App {
             eprintln!("Blackout {}.", if self.blackout { "on" } else { "off" });
         }
         if browse {
+            self.picker_target = PickerTarget::Main;
             self.file_picker = Some(VideoPicker::open(&control.window, &self.path));
+        } else if let Some(index) = deck_browse {
+            self.picker_target = PickerTarget::Deck(index);
+            self.file_picker = Some(VideoPicker::open_named(
+                &control.window,
+                &self.decks[index].settings.video_path,
+                &format!("Choose deck {} video (Assign to activate)", index + 1),
+            ));
         }
 
         if stop_output {
@@ -344,16 +610,22 @@ impl App {
             }
         }
         if let Some(output) = self.output.as_mut() {
+            if resync {
+                output.follow_controller.resync();
+            }
             let player = output.player.as_ref().unwrap();
             let result = if load {
-                let result = player.load(Path::new(&self.path));
+                let result = player
+                    .load_for_follow(Path::new(&self.path), self.follow.enabled && !self.deck_mix);
                 if result.is_ok() {
                     output.has_frame = false;
+                    output.follow_controller.resync();
                 }
                 result
             } else if pause {
                 player.pause(playback != Some(PlaybackState::Paused))
             } else if stop_video {
+                self.follow.enabled = false;
                 output.has_frame = false;
                 player.stop()
             } else {
@@ -363,10 +635,11 @@ impl App {
                 self.error = Some(error);
             }
         }
+        self.drive_follow(Instant::now());
         if quit {
             event_loop.exit();
         }
-        self.preferences.remember(&self.branding, &self.path);
+        self.remember_preferences();
         Ok(())
     }
 
@@ -485,6 +758,8 @@ impl ApplicationHandler<UserEvent> for App {
                             &self.branding,
                             self.blackout,
                             self.branding_only,
+                            self.deck_mix,
+                            &self.decks,
                         ) {
                             self.error = Some(error);
                             self.stop_output();
@@ -506,6 +781,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_file_picker();
+        self.drive_follow(Instant::now());
         if let Some(error) = self.preferences.take_error() {
             self.error = Some(error);
         }
@@ -527,7 +803,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.preferences.remember(&self.branding, &self.path);
+        self.remember_preferences();
         self.file_picker.take();
         self.stop_output();
         self.control.take();
@@ -535,6 +811,13 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 struct Output {
+    layers: [Option<DeckLayer>; 4],
+    layer_errors: [Option<(u64, String)>; 4],
+    blend: BlendController,
+    weights: BlendWeights,
+    blend_status: BlendStatus,
+    follow_controller: FollowController,
+    follow_decision: FollowDecision,
     player: Option<Player>,
     frame: Option<VideoFrame>,
     graphics: GlWindow,
@@ -552,6 +835,8 @@ impl Output {
         branding: &str,
         blackout: bool,
         branding_only: bool,
+        deck_mix: bool,
+        decks: &[ManualDeck; 4],
     ) -> Result<(), String> {
         let size = self.graphics.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -559,6 +844,72 @@ impl Output {
         }
         self.graphics.make_current()?;
         let size = video_size(size.width, size.height);
+        let now = Instant::now();
+        for (index, deck) in decks.iter().enumerate() {
+            let assignment = deck.active.as_ref().filter(|_| deck_mix);
+            if assignment.is_none() {
+                if let Some(layer) = self.layers[index].take() {
+                    layer.destroy(&mut self.graphics);
+                }
+                self.layer_errors[index] = None;
+                continue;
+            }
+            let assignment = assignment.unwrap();
+            if let Some(layer) = &mut self.layers[index] {
+                if layer.revision != assignment.revision {
+                    if let Err(error) = layer.reload(assignment) {
+                        layer.fail(error);
+                    }
+                }
+            } else if self.layer_errors[index]
+                .as_ref()
+                .is_none_or(|(revision, _)| *revision != assignment.revision)
+            {
+                match DeckLayer::new(&self.graphics, assignment) {
+                    Ok(layer) => {
+                        self.layers[index] = Some(layer);
+                        self.layer_errors[index] = None;
+                    }
+                    Err(error) => self.layer_errors[index] = Some((assignment.revision, error)),
+                }
+            }
+            if let Some(layer) = &mut self.layers[index] {
+                layer.follow(
+                    (index + 1) as u8,
+                    deck.settings.offset_ms,
+                    &snapshot.position,
+                    now,
+                );
+                if let Err(error) = layer.render(&mut self.graphics, size, self.force_frame) {
+                    layer.fail(error);
+                }
+            }
+        }
+        let ready = std::array::from_fn(|index| {
+            decks[index].bound() && self.layers[index].as_ref().is_some_and(DeckLayer::ready)
+        });
+        if deck_mix {
+            let (target, status) = mixing::targets(&snapshot.position, ready, now);
+            if status != self.blend_status {
+                eprintln!("Deck blend {status:?}.");
+            }
+            self.blend_status = status;
+            let ready = if matches!(
+                status,
+                BlendStatus::StaleTiming | BlendStatus::NeedsMixerWeights
+            ) {
+                [false; 4]
+            } else {
+                ready
+            };
+            self.weights = self.blend.step(target, ready, now);
+        } else {
+            self.blend = BlendController::default();
+            self.weights = BlendWeights::default();
+        }
+        let deck_textures: [_; 4] =
+            std::array::from_fn(|index| self.layers[index].as_ref().and_then(DeckLayer::texture));
+        let alphas = self.weights.overlay_alphas();
         if self.frame.as_ref().is_none_or(|frame| frame.size != size) {
             if let Some(frame) = self.frame.take() {
                 frame.destroy(&mut self.graphics);
@@ -569,17 +920,29 @@ impl Output {
         let frame = self.frame.as_ref().unwrap();
         let player = self.player.as_ref().unwrap();
         let state = player.state();
-        if matches!(state, PlaybackState::Playing | PlaybackState::Paused) {
+        let telemetry = player.telemetry();
+        let ready = telemetry.loaded && telemetry.generation == player.generation();
+        if ready && matches!(state, PlaybackState::Playing | PlaybackState::Paused) {
             // SAFETY: the player's creating GL context is current and the FBO
             // has matching allocated color storage owned by VideoFrame.
-            if unsafe {
+            let rendered = unsafe {
                 player.render(
                     frame.framebuffer.0.get(),
                     size[0],
                     size[1],
                     self.force_frame,
                 )
-            }? {
+            };
+            let rendered = match rendered {
+                Ok(rendered) => rendered,
+                Err(error) if deck_mix => {
+                    eprintln!("Advert render failed: {error}");
+                    self.has_frame = false;
+                    false
+                }
+                Err(error) => return Err(error),
+            };
+            if rendered {
                 self.has_frame = true;
                 if !self.logged_frame {
                     eprintln!("Video frame rendered through libmpv/OpenGL.");
@@ -589,6 +952,8 @@ impl Output {
         }
         self.force_frame = false;
         let show_video = self.has_frame
+            && ready
+            && (deck_mix || self.follow_decision.show_video)
             && !branding_only
             && matches!(state, PlaybackState::Playing | PlaybackState::Paused);
         let texture = frame.id;
@@ -605,6 +970,18 @@ impl Output {
                         Color32::WHITE,
                     );
                 }
+                if deck_mix && !branding_only {
+                    for (texture, alpha) in deck_textures.into_iter().zip(alphas) {
+                        if let Some(texture) = texture.filter(|_| alpha > 0.0) {
+                            painter.image(
+                                texture,
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::from_white_alpha((alpha * 255.0).round() as u8),
+                            );
+                        }
+                    }
+                }
                 draw_overlay(&painter, rect, snapshot, branding);
             }
         });
@@ -620,6 +997,11 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         if self.graphics.make_current().is_ok() {
+            for layer in &mut self.layers {
+                if let Some(layer) = layer.take() {
+                    layer.destroy(&mut self.graphics);
+                }
+            }
             drop(self.player.take());
             if let Some(frame) = self.frame.take() {
                 frame.destroy(&mut self.graphics);
@@ -627,98 +1009,16 @@ impl Drop for Output {
         } else {
             // A lost driver context cannot safely execute mpv's GL destructor.
             // Leak these native resources until process exit rather than invoke UB.
+            for layer in &mut self.layers {
+                if let Some(layer) = layer.take() {
+                    layer.abandon();
+                }
+            }
             if let Some(player) = self.player.take() {
                 let _ = player.stop();
                 std::mem::forget(player);
             }
             eprintln!("Output GL context was lost; native resources retained until exit.");
-        }
-    }
-}
-
-struct VideoFrame {
-    framebuffer: glow::NativeFramebuffer,
-    id: egui::TextureId,
-    size: [u32; 2],
-}
-
-impl VideoFrame {
-    fn new(graphics: &mut GlWindow, size: [u32; 2]) -> Result<Self, String> {
-        let gl = &graphics.gl;
-        // SAFETY: graphics has a current context; texture/FBO are owned here.
-        unsafe {
-            let texture = gl.create_texture()?;
-            let framebuffer = match gl.create_framebuffer() {
-                Ok(framebuffer) => framebuffer,
-                Err(error) => {
-                    gl.delete_texture(texture);
-                    return Err(error);
-                }
-            };
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                size[0] as i32,
-                size[1] as i32,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(None),
-            );
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(texture),
-                0,
-            );
-            if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
-                gl.delete_framebuffer(framebuffer);
-                gl.delete_texture(texture);
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                return Err("Could not allocate video framebuffer".into());
-            }
-            gl.clear_color(0.0, 0.0, 0.0, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            let id = graphics.egui.painter.register_native_texture(texture);
-            Ok(Self {
-                framebuffer,
-                id,
-                size,
-            })
-        }
-    }
-
-    fn destroy(self, graphics: &mut GlWindow) {
-        // Painter owns the registered texture, not the framebuffer.
-        graphics.egui.painter.free_texture(self.id);
-        // SAFETY: the creating GL context is current.
-        unsafe {
-            graphics.gl.delete_framebuffer(self.framebuffer);
         }
     }
 }
@@ -808,6 +1108,13 @@ mod tests {
     }
 
     #[test]
+    fn formats_reported_source_position_including_pre_roll() {
+        assert_eq!(source_time(42_500), "00:42.500");
+        assert_eq!(source_time(120_000), "02:00.000");
+        assert_eq!(source_time(-550), "-00:00.550");
+    }
+
+    #[test]
     fn restores_fields_without_starting_output_and_explicit_video_overrides_saved_path() {
         let mut random = [0; 8];
         getrandom::fill(&mut random).unwrap();
@@ -819,6 +1126,12 @@ mod tests {
         {
             let mut store = PreferencesStore::at(path.clone()).unwrap();
             store.remember("Retrowave", "/videos/remembered.mp4");
+            let mut decks: [mixing::DeckVideoSettings; 4] = Default::default();
+            decks[1] = mixing::DeckVideoSettings {
+                video_path: "/videos/deck-two.mp4".into(),
+                offset_ms: 9_000_000,
+            };
+            store.remember_decks(&decks);
         }
         let (_, updates) = watch::channel(ReceiverSnapshot::default());
         {
@@ -829,6 +1142,11 @@ mod tests {
             );
             assert_eq!(app.branding, "Retrowave");
             assert_eq!(app.path, "/videos/remembered.mp4");
+            assert!(!app.follow.enabled);
+            assert!(!app.deck_mix);
+            assert!(app.decks.iter().all(|deck| deck.active.is_none()));
+            assert_eq!(app.decks[1].settings.video_path, "/videos/deck-two.mp4");
+            assert_eq!(app.decks[1].settings.offset_ms, 600_000);
             assert!(app.output.is_none());
             assert!(app.selected.is_none());
         }

@@ -11,12 +11,16 @@ pub(super) struct VideoPicker {
 
 impl VideoPicker {
     pub fn open(parent: &Window, current_path: &str) -> Self {
+        Self::open_named(parent, current_path, "Choose background video")
+    }
+
+    pub fn open_named(parent: &Window, current_path: &str, title: &str) -> Self {
         let extensions: Vec<_> = VIDEO_EXTENSIONS
             .iter()
             .flat_map(|extension| [extension.to_string(), extension.to_uppercase()])
             .collect();
         let mut dialog = rfd::AsyncFileDialog::new()
-            .set_title("Choose background video")
+            .set_title(title)
             .set_parent(parent)
             .add_filter("Video files", &extensions)
             .add_filter("All files", &["*"]);

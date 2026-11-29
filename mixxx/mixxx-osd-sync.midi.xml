@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<MixxxControllerPreset mixxxVersion="2.5.0+" schemaVersion="1">
+    <info>
+        <name>mixxx-osd Position Sync (read-only prototype)</name>
+        <author>mixxx-osd</author>
+        <description>Reports deck source positions to mixxx-osd. Does not control playback or audio.</description>
+    </info>
+    <controller id="mixxx-osd Sync">
+        <scriptfiles>
+            <file filename="mixxx-osd-sync.js" functionprefix="MixxxOsdSync"/>
+        </scriptfiles>
+        <controls/>
+        <outputs/>
+    </controller>
+</MixxxControllerPreset>
