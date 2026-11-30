@@ -39,7 +39,7 @@ enum UserEvent {
 fn draw_position_status(ui: &mut egui::Ui, position: &crate::position::PositionSnapshot) {
     use crate::position::PositionStatus;
     if position.status == PositionStatus::Disabled {
-        ui.weak("Position tracking: off (experimental --sync-midi)");
+        ui.weak("Position tracking: off (start with --auto-video or --sync-midi)");
         return;
     }
     ui.separator();
@@ -579,7 +579,7 @@ impl App {
                 }
                 ui.separator();
                 ui.weak(
-                    "Prototype: no reverse/scratch sync or preview. Keep the advert loaded for fallback.",
+                    "Reverse/scratch sync and preview are not supported. Keep the advert loaded for fallback.",
                 );
                 quit = ui.button("Quit").clicked();
                 });

@@ -1,20 +1,35 @@
 # mixxx-osd
 
 A Rust companion for Mixxx projector visuals. It includes a local Icecast metadata
-receiver and basic two-window video output using **embedded libmpv**. OBS, an
+receiver and synchronized two-window video output using **embedded libmpv**. OBS, an
 external Icecast server and the mpv executable are not required.
 
 ## Run
 
-Install a Rust toolchain supporting edition 2024 (Rust 1.85 or newer), then run
-`cargo run --locked` from this directory. Use `cargo run --locked -- --help` for
-environment options. Stop with Ctrl-C.
+Start the built or installed executable **before starting the patched Mixxx**:
+
+`mixxx-osd --gui --auto-video`
+
+This opens the control window and enables the MIDI bridge for automatic file
+detection, deck synchronization and video crossfades. The built-in receiver also
+starts for the broadcast artist/title overlay. Use `mixxx-osd --help` for options.
+Close the control window or press Ctrl-C to stop.
+
+The examples assume `mixxx-osd` is on your `PATH`. If running directly from this
+source checkout, use `./target/release/mixxx-osd` instead, for example
+`./target/release/mixxx-osd --gui --auto-video`. Rust and Cargo are only needed to
+build from source; see **Development**, not the normal launch workflow.
+
+**Do not omit `--auto-video` for automatic videos.** `--gui` alone runs a
+background/advert player without a MIDI file-identity feed. Start mixxx-osd first
+so its **mixxx-osd Sync** virtual controller exists when Mixxx starts.
 
 ### Graphical mode
 
-Run `cargo run --locked -- --gui` for the control window. Click **Browse…** beside
-the video path to choose a local video, select the projector in the display
-dropdown, and click **Start output**.
+With `mixxx-osd --gui --auto-video` running, click **Browse…** beside the
+background/default-advert path, choose a local advert video, select the projector
+in the display dropdown, and click **Start output**. Load song videos in Mixxx;
+there are no manual per-deck video assignments in mixxx-osd.
 Fullscreen output is never started on an arbitrary/default display.
 
 The file chooser uses the Linux desktop's XDG portal and filters supported video
@@ -32,10 +47,10 @@ An explicit `--video` argument overrides the remembered path. A missing video
 can remain remembered until its drive is reconnected or another file is selected.
 
 For a small, safe test window, run
-`cargo run --locked -- --gui --windowed --video /path/to/background.mp4`.
+`mixxx-osd --gui --auto-video --windowed --video /path/to/advert.mp4`.
 
 To explicitly start fullscreen on a named display, run
-`cargo run --locked -- --gui --screen HDMI-A-1 --video /path/to/background.mp4`.
+`mixxx-osd --gui --auto-video --screen HDMI-A-1 --video /path/to/advert.mp4`.
 
 Use the exact name shown in the dropdown. Missing or ambiguous names leave only
 the control window open. Configure the desktop to extend displays, not mirror.
@@ -56,7 +71,7 @@ required: the stable C API is loaded dynamically. Missing libmpv reports an erro
 in Controls when starting output; headless receiver operation is unaffected.
 Native Wayland uses EGL with independent window contexts; X11 prefers GLX and
 shares one context across both window surfaces. Native Wayland is the recommended
-path for this prototype. On the tested Mesa/XWayland stack, external X11 image
+path for video output. On the tested Mesa/XWayland stack, external X11 image
 capture combined with context switching can stall the graphics driver; do not
 use that path during a show. This remains a known qualification issue.
 
@@ -64,21 +79,22 @@ Only regular local video files with common video extensions are accepted.
 Playlists, automatic sidecar/subtitle discovery, user mpv configuration/scripts,
 URL handling and referenced network protocols are disabled. Software decoding is
 used initially; video render targets are capped at 1920×1080 and presentation is
-scheduled at approximately 30 fps. This is a prototype, not a GPU-driver sandbox:
-native library failures can still terminate the application.
+scheduled at approximately 30 fps. Playback runs in-process rather than in a
+GPU-driver sandbox; native library failures can still terminate the application.
 
 Display topology is checked periodically. Missing/mismatched fullscreen targets
 stop output rather than deliberately redirecting it to another monitor.
 Compositors may briefly relocate a window before removal is observed; physical
 HDMI hotplug and projector testing are still required. There is no automatic
 restart after hotplug, screen-identity persistence, preview, saved
-show profiles, idle inhibition, automatic video lookup or frame-accurate
+show profiles, idle inhibition or frame-accurate
 scratch/reverse synchronisation yet.
 
 ### Receiver-only mode
 
-Running without `--gui` preserves the original JSON-lines receiver, without
-creating windows or loading libmpv.
+Run `mixxx-osd` without switches for the JSON-lines metadata receiver, without
+creating windows or loading libmpv. Add `--sync-midi` for headless timing/file
+reports: `mixxx-osd --sync-midi`.
 
 The receiver listens on `127.0.0.1:18765` by default. It generates an
 owner-readable credential file at `$XDG_CONFIG_HOME/mixxx-osd/source-password`
@@ -121,14 +137,29 @@ Audio is continuously drained and discarded, never decoded, played, recorded or
 relayed. No separate Icecast installation or internet connection is needed.
 Mixxx configuration is not modified automatically.
 
-## Experimental Mixxx position tracking
+### Two feeds, two readiness checks
+
+- **Files, position and crossfades:** launch with `--gui --auto-video` and enable
+  the **mixxx-osd Sync** controller mapping in the patched Mixxx. Detected paths
+  and advancing deck positions confirm this feed is working.
+- **Displayed artist/title:** enable the local broadcasting connection above,
+  enable dynamic Ogg metadata and UTF-8, and disable custom/static metadata.
+
+“Mixxx connected” confirms only the broadcast connection. It does not prove the
+MIDI file feed is enabled or that track metadata has arrived. If the title is
+missing, check broadcasting metadata; if detected paths/positions are missing,
+check the startup switches and controller mapping. A desktop launcher should use
+`mixxx-osd --gui --auto-video`, not just `mixxx-osd --gui`.
+
+## Mixxx file identity and position tracking
 
 This feed reports deck positions. Stock Mixxx supports legacy following;
 **automatic file loading requires the patched build described below**.
 Ordinary Icecast artist/title updates do not include the deck playhead. The
-prototype adds a read-only timing-metadata feed through a virtual ALSA MIDI port
-created inside this application. A small controller mapping runs inside Mixxx;
-no bridge program or custom Mixxx build is required.
+application adds a read-only timing-metadata feed through a virtual ALSA MIDI port
+created inside this application. A small controller mapping runs inside Mixxx.
+Stock Mixxx supports numeric timing; automatic file detection additionally needs
+the patched Mixxx build. No external bridge program is needed.
 
 ### One-time setup (native Linux Mixxx 2.5+)
 
@@ -138,10 +169,10 @@ no bridge program or custom Mixxx build is required.
    `~/.mixxx/controllers/`. Flatpak and custom settings directories differ.
    Do not replace your DJ hardware's existing mapping.
 2. Start this application first:
-   `cargo run --locked --release -- --gui --sync-midi`.
-3. Start Mixxx and open Preferences → Controllers. Enable the new
+   `mixxx-osd --gui --auto-video`.
+3. Start the patched Mixxx and open Preferences → Controllers. Enable the new
    **mixxx-osd Sync** virtual device (it may include the client and port name
-   twice). Select **mixxx-osd Position Sync (read-only prototype)** as its mapping.
+   twice). Select **mixxx-osd Position Sync (read-only)** as its mapping.
 4. Keep your normal controller and audio setup unchanged. Play a track on deck 1.
    The laptop controls should show a MIDI position section with the reported
    source position, duration, play/pause state and nominal speed for each deck.
@@ -153,7 +184,7 @@ discovery. If it is missing after restarting the app, reopen controller settings
 or restart Mixxx during rehearsal. There is no automatic MIDI device/mapping
 installation or guaranteed hotplug reconnection yet.
 
-The new `--sync-midi` flag works in receiver-only mode too. JSON snapshots gain a
+The `--sync-midi` flag works in receiver-only mode too. JSON snapshots gain a
 `position` object with `status`, `source`, optional `error`, and four deck slots.
 Each populated slot includes `deck`, `loaded`, `playing`, `position_ms`,
 `duration_ms`, `rate_x10000`, `session`, `sequence`, optional `contribution`, and
@@ -176,7 +207,7 @@ If MIDI setup fails, status is `unavailable`; video and Icecast metadata still r
 - `rate_x10000 / 10000` is the nominal slider speed, including slider orientation
   and reverse. It is not the actual instantaneous scratching or pitch-bend speed.
 - Deck slots are explicit: the title reported by Icecast is **not automatically
-  associated with a deck**, and the prototype does not identify the loudest deck.
+  associated with a deck**, and mixer contributions are estimates, not measured audio power.
 - Duration is bounded to 24 hours per track and up to four decks are reported.
 
 The mapping never writes Mixxx controls and the application never sends MIDI
@@ -201,6 +232,100 @@ remain independent.
 Controller timers depend on Mixxx's GUI scheduling, so measure behaviour with
 your actual Mixxx version and normal DJ load before relying on the telemetry.
 
+## Automatic Mixxx videos and advert crossfades
+
+Automatic video loading requires a build of the
+[Mixxx file-identity fork](https://github.com/ripleyeldridge/mixxx/tree/osd/file-identity),
+plus the updated `mixxx/mixxx-osd-sync.js` mapping. In this checkout, the patched
+Mixxx executable is `../mixxx/build-osd/mixxx`; use that rather than the unpatched
+system Mixxx. Stock Mixxx still
+supports timing and legacy single-video following, but cannot identify files;
+the control window explains this instead of guessing from artist/title.
+
+### Workflow
+
+1. Start `mixxx-osd --gui --auto-video`.
+2. Choose the club-night advert in **Background / default advert video** and start
+   a windowed output first. **Load / restart** replaces the live advert.
+3. Run the patched Mixxx and enable the updated read-only controller mapping.
+4. Load a local video into a Mixxx deck. mixxx-osd detects that exact file,
+   preloads it silently, and follows that deck's playhead even while inaudible.
+5. Move Mixxx's faders/crossfader: visuals blend advert → video → video → advert.
+   Finished, paused and empty decks return to the advert. Audio-only, missing,
+   unready, unsupported or failed videos also give their share to the advert.
+
+**There are no manual deck file slots to assign.** Deck rows show detected paths,
+video status/errors and timing offsets only (±600 seconds; positive advances
+video). Title/artist edits do not identify or replace a video. The full path,
+library ID and per-deck load generation identify it instead, including
+same-duration replacements and unload/reload of the same file. An external file
+replacement under the same path requires reloading that deck in Mixxx.
+
+The advert loops independently at 1×. Its pause/stop controls are disabled while
+automatic mode is enabled so fallback cannot accidentally be stopped.
+Normal endings fade a retained final frame back to the advert (approximately
+80 ms time constant); stale/failed sources are hidden immediately. **Blackout**,
+**Branding only** and **Stop output** remain global overrides. A missing or failed
+advert necessarily gives black/branding fallback; choose a valid advert first.
+
+`--deck-mix` remains an alias for `--auto-video`. Graphical `--sync-midi` also
+starts in automatic-video mode unless a legacy `--follow-*` mode was requested.
+Projection still requires an explicit screen/window choice. Old saved manual
+paths are ignored; offsets are preserved. `--deck-video` now reports migration
+guidance rather than arming obsolete assignments. Legacy single-video following
+can still be enabled after disabling **Automatically play Mixxx videos**.
+
+### Patched Mixxx API and side-by-side build
+
+The patch is in the provided `../mixxx` source checkout, branch
+`osd/file-identity`. It adds the read-only scripting method
+`engine.getTrackFileInfo("[Channel1]")`, returning `{path, trackId, generation}`.
+The path and library ID are strings; the generation is a session-local 28-bit
+counter. A single locked `PlayerInfo` snapshot supplies all fields. Metadata
+edits/redundant registrations preserve it; actual track changes and unload/reload
+advance it. Only configured deck groups are exposed. This adds no network
+service and does not write Mixxx files or alter its audio engine.
+
+Build separately; **do not install over the system Mixxx**. Install the upstream
+build dependencies first (review `../mixxx/tools/debian_buildenv.sh` before using
+its `setup` command). These include GTest/GMock for tests and Chromaprint
+headers/library for the application. From this repository use:
+
+- `cmake -S ../mixxx -B ../mixxx/build-osd -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON`
+- `cmake --build ../mixxx/build-osd --parallel 4`
+- `ctest --test-dir ../mixxx/build-osd -R '^ControllerScriptEngineLegacyTrackFileInfoTest\.' --output-on-failure`
+  uses the upstream test working directory and offscreen Qt configuration.
+
+Rehearse with a **separate settings directory and a disposable/copy library**,
+not the live `~/.mixxx` directory. The built executable can use Mixxx's
+`--settingsPath` option and `--resourcePath` pointing at the source `res`
+directory. Copy both updated mapping files into that separate directory's
+`controllers` folder while Mixxx is closed. The mappings installed earlier in
+`~/.mixxx/controllers` are not updated automatically. Do not launch two Mixxx
+instances sharing the same library or sound devices.
+
+### Protocol and operational limits
+
+Patched Mixxx plus the new mapping sends v3 packets carrying timing, weights,
+load generation, decimal track ID and a bounded UTF-8 path together. The mapping
+checks identity before/after reading numeric controls and skips inconsistent
+samples. Paths are limited to 4096 UTF-8 bytes and MIDI-safe packed; packet length,
+UTF-8, checksum, numeric bounds, local absolute paths, session and sequence are
+validated. v1/v2 decoding remains supported for legacy following. Only local
+regular video files are opened, with audio, scripts and networking disabled.
+
+The feed is local MIDI, **not an authenticated file-opening interface**. With
+automatic mode armed, a trusted local MIDI sender can cause local video files to
+be opened. Do not attach untrusted MIDI clients. No path-based library guessing
+or database polling is used. An MP4 extension does not prove it contains video;
+audio-only MP4s produce a clear error and use the advert.
+
+Up to five silent software decoders may run. Rehearse CPU/GPU load with local,
+seek-friendly 720p/1080p media before live use. Mixer weights estimate fader
+contribution, not sound power; custom curves/EQ/gain/silence/external routing may
+differ. The OSD is drawn once and still uses Mixxx's broadcast title/artist, so
+its title changeover can differ from the visual blend.
+
 ## Legacy single-video following (stock Mixxx)
 
 The selected local video can now follow a Mixxx deck's source position, pause
@@ -223,7 +348,7 @@ start-time difference or display delay, not a different song arrangement.
    **Follow Mixxx** returns to silent 1× looping playback.
 
 For explicit command-line arming:
-`cargo run --locked --release -- --gui --follow-deck 1 --video /path/to/matching.mp4`.
+`mixxx-osd --gui --follow-deck 1 --video /path/to/matching.mp4`.
 Add `--video-offset-ms 100` to advance by 100 ms. The follow flags enable the MIDI
 input automatically but do not start projection unless an output screen/window
 was explicitly requested. Normal launches keep following off; its armed flag,
@@ -279,99 +404,6 @@ deck handover and offset calibration with the actual projector. Use local,
 seek-friendly 720p/1080p files first. Physical HDMI recovery, projector latency and
 a full set-length run remain live qualification tasks.
 
-## Automatic Mixxx videos and advert crossfades
-
-Automatic video loading requires the patched Mixxx 2.5 source in
-`../mixxx`, plus the updated `mixxx/mixxx-osd-sync.js` mapping. Stock Mixxx still
-supports timing and legacy single-video following, but cannot identify files;
-the control window explains this instead of guessing from artist/title.
-
-### Workflow
-
-1. Start `cargo run --locked --release -- --gui --auto-video`.
-2. Choose the club-night advert in **Background / default advert video** and start
-   a windowed output first. **Load / restart** replaces the live advert.
-3. Run the patched Mixxx and enable the updated read-only controller mapping.
-4. Load a local video into a Mixxx deck. mixxx-osd detects that exact file,
-   preloads it silently, and follows that deck's playhead even while inaudible.
-5. Move Mixxx's faders/crossfader: visuals blend advert → video → video → advert.
-   Finished, paused and empty decks return to the advert. Audio-only, missing,
-   unready, unsupported or failed videos also give their share to the advert.
-
-**There are no manual deck file slots to assign.** Deck rows show detected paths,
-video status/errors and timing offsets only (±600 seconds; positive advances
-video). Title/artist edits do not identify or replace a video. The full path,
-library ID and per-deck load generation identify it instead, including
-same-duration replacements and unload/reload of the same file. An external file
-replacement under the same path requires reloading that deck in Mixxx.
-
-The advert loops independently at 1×. Its pause/stop controls are disabled while
-automatic mode is enabled so fallback cannot accidentally be stopped.
-Normal endings fade a retained final frame back to the advert (approximately
-80 ms time constant); stale/failed sources are hidden immediately. **Blackout**,
-**Branding only** and **Stop output** remain global overrides. A missing or failed
-advert necessarily gives black/branding fallback; choose a valid advert first.
-
-`--deck-mix` remains an alias for `--auto-video`. Graphical `--sync-midi` also
-starts in automatic-video mode unless a legacy `--follow-*` mode was requested.
-Projection still requires an explicit screen/window choice. Old saved manual
-paths are ignored; offsets are preserved. `--deck-video` now reports migration
-guidance rather than arming obsolete assignments. Legacy single-video following
-can still be enabled after disabling **Automatically play Mixxx videos**.
-
-### Patched Mixxx API and side-by-side build
-
-The patch is in the provided `../mixxx` source checkout, branch
-`osd/file-identity`. It adds the read-only scripting method
-`engine.getTrackFileInfo("[Channel1]")`, returning `{path, trackId, generation}`.
-The path and library ID are strings; the generation is a session-local 28-bit
-counter. A single locked `PlayerInfo` snapshot supplies all fields. Metadata
-edits/redundant registrations preserve it; actual track changes and unload/reload
-advance it. Only configured deck groups are exposed. This adds no network
-service and does not write Mixxx files or alter its audio engine.
-
-Build separately; **do not install over the system Mixxx**. Install the upstream
-build dependencies first (review `../mixxx/tools/debian_buildenv.sh` before using
-its `setup` command). Known local configure blockers at implementation time were
-GTest for tests and Chromaprint development headers/library for the application;
-additional missing dependencies may be reported afterwards. Once available, from
-this repository use:
-
-- `cmake -S ../mixxx -B ../mixxx/build-osd -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON`
-- `cmake --build ../mixxx/build-osd --parallel 4`
-- `ctest --test-dir ../mixxx/build-osd -R '^ControllerScriptEngineLegacyTrackFileInfoTest\.' --output-on-failure`
-  uses the upstream test working directory and offscreen Qt configuration.
-
-Rehearse with a **separate settings directory and a disposable/copy library**,
-not the live `~/.mixxx` directory. The built executable can use Mixxx's
-`--settingsPath` option and `--resourcePath` pointing at the source `res`
-directory. Copy both updated mapping files into that separate directory's
-`controllers` folder while Mixxx is closed. The mappings installed earlier in
-`~/.mixxx/controllers` are not updated automatically. Do not launch two Mixxx
-instances sharing the same library or sound devices.
-
-### Protocol and operational limits
-
-Patched Mixxx plus the new mapping sends v3 packets carrying timing, weights,
-load generation, decimal track ID and a bounded UTF-8 path together. The mapping
-checks identity before/after reading numeric controls and skips inconsistent
-samples. Paths are limited to 4096 UTF-8 bytes and MIDI-safe packed; packet length,
-UTF-8, checksum, numeric bounds, local absolute paths, session and sequence are
-validated. v1/v2 decoding remains supported for legacy following. Only local
-regular video files are opened, with audio, scripts and networking disabled.
-
-The feed is local MIDI, **not an authenticated file-opening interface**. With
-automatic mode armed, a trusted local MIDI sender can cause local video files to
-be opened. Do not attach untrusted MIDI clients. No path-based library guessing
-or database polling is used. An MP4 extension does not prove it contains video;
-audio-only MP4s produce a clear error and use the advert.
-
-Up to five silent software decoders may run. Rehearse CPU/GPU load with local,
-seek-friendly 720p/1080p media before live use. Mixer weights estimate fader
-contribution, not sound power; custom curves/EQ/gain/silence/external routing may
-differ. The OSD is drawn once and still uses Mixxx's broadcast title/artist, so
-its title changeover can differ from the visual blend.
-
 ## Library and protocol
 
 `Receiver::bind(ReceiverConfig::new(password)?)` creates the listener.
@@ -408,11 +440,23 @@ packet, field, connection and timeout limits bound resource use. Incomplete or
 invalid source traffic closes that connection; metadata/admin requests return
 HTTP errors without logging credentials.
 
-The native libshout metadata path and basic native Wayland/X11 playback have been
-smoke-tested. Actual Mixxx track transitions, physical HDMI recovery and a full
-club-length rehearsal still need validation before live use.
+The patched Mixxx-to-OSD workflow has been tested with actual file detection,
+advancing playheads, mixer-driven video crossfades, natural-EOF advert recovery,
+and real broadcast artist/title overlays. Native Wayland/X11 playback has also
+been smoke-tested. Physical HDMI recovery and a full club-length rehearsal remain
+hardware-specific checks.
 
 ## Development
+
+### Build from source
+
+Normal operation uses the `mixxx-osd` executable, not Cargo. Developers need a
+Rust toolchain supporting edition 2024 (Rust 1.85 or newer) and the native build
+dependencies below. Build the application with `cargo build --locked --release`;
+the executable is `target/release/mixxx-osd`. After building, run
+`./target/release/mixxx-osd --gui --auto-video`.
+
+### Checks and integration tests
 
 - `cargo fmt --check`
 - `cargo clippy --locked --all-targets -- -D warnings`
@@ -461,7 +505,7 @@ settings and the test library are deleted. Nothing changes live Mixxx settings.
 Native libshout's identical repeated `charset=UTF-8` query hint is supported;
 conflicting charsets and other duplicate query fields remain rejected.
 Add `--x11` to force the X11 path and request a resize with xdotool.
-The experimental `--capture` option saves screenshots under `target/gui-smoke/`
+The optional `--capture` option saves screenshots under `target/gui-smoke/`
 using ImageMagick, but can reproduce the Mesa/XWayland stall noted above.
 Add `--interactive` to also test
 pause/resume and closing/restarting output through injected input. That requires

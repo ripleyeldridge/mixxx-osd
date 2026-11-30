@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
              --video PATH: local looping background video (requires --gui)\n\
              --screen NAME: explicitly start fullscreen on this exact monitor name\n\
              --windowed: start a windowed test output instead (requires --gui)\n\
-             --sync-midi: enable the experimental read-only Mixxx position bridge\n\
+             --sync-midi: enable the read-only Mixxx file-identity and position bridge\n\
              --follow-deck N: follow deck 1..4 (requires --gui; enables MIDI)\n\
              --follow-auto: follow estimated active deck (requires --gui; enables MIDI)\n\
              --video-offset-ms N: positive advances video; range +/-600000 (requires --gui)\n\

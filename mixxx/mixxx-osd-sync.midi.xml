@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <MixxxControllerPreset mixxxVersion="2.5.0+" schemaVersion="1">
     <info>
-        <name>mixxx-osd Position Sync (read-only prototype)</name>
+        <name>mixxx-osd Position Sync (read-only)</name>
         <author>mixxx-osd</author>
-        <description>Reports deck source positions to mixxx-osd. Does not control playback or audio.</description>
+        <description>Reports deck file identity, source positions and mixer contributions to mixxx-osd. Does not control playback or audio.</description>
     </info>
     <controller id="mixxx-osd Sync">
         <scriptfiles>
