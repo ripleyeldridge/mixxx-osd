@@ -6,6 +6,148 @@ Playback uses **embedded libmpv**. OBS, Live Broadcasting, an external Icecast
 server and the mpv executable are not required. An optional Icecast receiver is
 retained for compatibility with older Mixxx setups.
 
+## Final setup and configuration reference
+
+The working setup uses **one read-only MIDI feed** for file identity, deck
+position, mixer contributions and track tags. **Icecast and Live Broadcasting
+are not needed for normal OSD operation.**
+
+### Required applications and locations
+
+- Patched Mixxx: [ripleyeldridge/mixxx, branch `osd/file-identity`](https://github.com/ripleyeldridge/mixxx/tree/osd/file-identity).
+  Use the metadata-enabled build, not the system Mixxx launcher or an earlier
+  file-identity-only build.
+- Companion: [ripleyeldridge/mixxx-osd](https://github.com/ripleyeldridge/mixxx-osd),
+  branch `master`.
+- Local source checkouts: `~/Projects/mixxx` and `~/Projects/mixxx-osd`.
+- Built Mixxx executable: `~/Projects/mixxx/build-osd/mixxx`.
+- Built OSD executable: `~/Projects/mixxx-osd/target/release/mixxx-osd`.
+- Runtime requirements: Linux with working OpenGL, `libmpv.so.2` (usually Ubuntu's
+  `libmpv2` package), ALSA sequencer access and an XDG desktop portal for file
+  browsing. Build instructions are in [Development](#development); Cargo is not
+  needed to launch the built applications.
+
+### 1. Deploy the binary and controller mapping
+
+These commands assume both applications have already been built locally.
+Between sessions, stop projection and close both applications before updating.
+Install the OSD executable and **both** mapping files; existing destination files
+receive numbered backups:
+
+```bash
+project="$HOME/Projects/mixxx-osd"
+
+install -Dm755 --backup=numbered \
+  "$project/target/release/mixxx-osd" \
+  "$HOME/.local/bin/mixxx-osd"
+
+for file in mixxx-osd-sync.js mixxx-osd-sync.midi.xml; do
+  install -Dm644 --backup=numbered \
+    "$project/mixxx/$file" \
+    "$HOME/.mixxx/controllers/$file"
+done
+```
+
+These paths assume a native Linux Mixxx installation using `~/.mixxx`.
+If you use a custom settings directory, install the mapping files in that
+directory's `controllers` subdirectory instead. Do not delete your library,
+settings or existing DJ hardware mappings.
+
+Keep the patched Mixxx executable in its build directory and point it at its
+source resources as shown below; do not copy the Mixxx binary alone over the
+system installation.
+
+### 2. Start OSD first
+
+```bash
+"$HOME/.local/bin/mixxx-osd" --gui --auto-video
+```
+
+This creates the **mixxx-osd Sync** virtual MIDI device before Mixxx scans for
+controllers. A desktop launcher should use these same switches. `--gui` alone
+does not enable automatic file detection or the controller metadata feed.
+
+### 3. Start the patched Mixxx
+
+In a second terminal:
+
+```bash
+"$HOME/Projects/mixxx/build-osd/mixxx" \
+  --resource-path "$HOME/Projects/mixxx/res"
+```
+
+In **Preferences → Controllers**:
+
+1. Select **mixxx-osd Sync**; the device name may repeat the client/port name.
+2. Enable the device.
+3. Select **mixxx-osd Position Sync (read-only)** as its mapping and apply.
+4. Leave your normal DJ controller mapping and sound configuration unchanged.
+
+If an old local broadcasting profile was created solely for mixxx-osd, disable
+that profile in **Preferences → Live Broadcasting** to avoid retry warnings.
+Leave unrelated radio/streaming profiles alone. Do not add `--icecast` to the
+normal launch command: that explicitly selects broadcast compatibility captions.
+
+### 4. Configure the audience output
+
+1. Set the **Club-night name**.
+2. Browse to a valid **Background / default advert video**.
+3. Begin with **Windowed test output**, then click **Start output**.
+   When changing the advert during an existing output, use **Load / restart**.
+4. Open **OSD appearance** to choose the font, size, text color, text-panel color
+   and opacity. These apply live and save automatically. The panel color does not
+   change the video background.
+5. After testing, stop output, choose the projector by its exact display name,
+   and restart output in fullscreen. Configure the desktop to extend displays
+   rather than mirror them.
+
+There are no manual per-deck video assignments: load the song's video file in
+Mixxx and the companion detects that exact file automatically. Mixxx supplies
+audio; all video audio in mixxx-osd stays disabled.
+
+### 5. Verify before a session
+
+- Play an audio-only test track with its channel fader open. Confirm an advancing
+  deck position, **Track info: controller MIDI · deck N**, and its artist/title
+  over the advert.
+- Load a video track in Mixxx. Confirm its detected path and synchronized video;
+  check play/pause and an ordinary cue jump.
+- Play a second video and crossfade between decks. Confirm a blended picture and
+  a stable caption following the dominant deck.
+- Using a test track, edit its title in Mixxx. The caption should update without
+  restarting the video.
+- Let the last track finish, then unload the decks. The advert should return,
+  the song line should clear, and club branding should remain.
+- Change OSD styling and check readability at the projector's actual resolution.
+  Font size scales with output height; increase it as needed.
+- Check **Branding only**, **Blackout** and **Stop output**. Escape in the focused
+  audience window stops projection without quitting the control application.
+
+Near crossfade ties retain the current caption; initially ambiguous ties,
+paused/closed/empty/ended decks and stale timing can intentionally leave only
+club branding. Physical projector/hotplug behavior and a full set-length
+rehearsal are still hardware-specific checks.
+
+### Settings and quick troubleshooting
+
+Appearance, club-night name, advert path and deck offsets are stored in
+`~/.config/mixxx-osd/settings.json`, or `$XDG_CONFIG_HOME/mixxx-osd/settings.json`.
+Keep custom TTF/OTF files available at their selected paths. Normal updates retain
+these settings; they do not automatically start projection.
+
+- **No detected paths or positions:** check `--gui --auto-video`, start order,
+  and the enabled controller mapping. If OSD was restarted after Mixxx, reopen
+  controller settings/re-enable the device or restart Mixxx when safe.
+- **Paths work but MIDI tags need an update:** refresh both mapping files and
+  restart the metadata-enabled patched Mixxx, not the system executable.
+- **Unexpectedly waiting for broadcast metadata:** remove `--icecast` unless you
+  deliberately want the optional legacy receiver.
+- **No caption while connected:** play a track with non-negligible mixer
+  contribution. Caption selection uses fader estimates, not measured audio power.
+- **Black instead of advert fallback:** confirm the main-slot advert is loaded
+  and actually contains a playable video stream. An `.mp4` extension alone does
+  not guarantee video is present.
+
 ## Run
 
 Start the built or installed executable **before starting the patched Mixxx from https://github.com/ripleyeldridge/mixxx**:
