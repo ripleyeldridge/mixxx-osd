@@ -4,12 +4,12 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use winit::window::Window;
 
 /// The OS dialog runs outside the event loop so video keeps rendering.
-pub(super) struct VideoPicker {
+pub(super) struct FilePicker {
     result: oneshot::Receiver<Option<PathBuf>>,
     task: JoinHandle<()>,
 }
 
-impl VideoPicker {
+impl FilePicker {
     pub fn open(parent: &Window, current_path: &str) -> Self {
         Self::open_named(parent, current_path, "Choose background video")
     }
@@ -19,10 +19,31 @@ impl VideoPicker {
             .iter()
             .flat_map(|extension| [extension.to_string(), extension.to_uppercase()])
             .collect();
+        Self::open_filtered(parent, current_path, title, "Video files", &extensions)
+    }
+
+    pub fn open_font(parent: &Window, current_path: &str) -> Self {
+        let extensions = ["ttf", "otf", "TTF", "OTF"].map(str::to_owned);
+        Self::open_filtered(
+            parent,
+            current_path,
+            "Choose OSD font",
+            "Font files",
+            &extensions,
+        )
+    }
+
+    fn open_filtered(
+        parent: &Window,
+        current_path: &str,
+        title: &str,
+        filter: &str,
+        extensions: &[String],
+    ) -> Self {
         let mut dialog = rfd::AsyncFileDialog::new()
             .set_title(title)
             .set_parent(parent)
-            .add_filter("Video files", &extensions)
+            .add_filter(filter, extensions)
             .add_filter("All files", &["*"]);
         if !current_path.is_empty() {
             let path = Path::new(current_path);
@@ -54,7 +75,7 @@ impl VideoPicker {
     }
 }
 
-impl Drop for VideoPicker {
+impl Drop for FilePicker {
     fn drop(&mut self) {
         self.task.abort();
     }

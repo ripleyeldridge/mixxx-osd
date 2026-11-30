@@ -90,6 +90,33 @@ restart after hotplug, screen-identity persistence, preview, saved
 show profiles, idle inhibition or frame-accurate
 scratch/reverse synchronisation yet.
 
+### OSD appearance
+
+Open **OSD appearance** below the club-night name in the control window. Changes
+apply to the audience output immediately, without restarting the video,
+projection or Mixxx synchronization:
+
+- **Font:** bundled sans serif, bundled monospace, or **Custom TTF / OTF**.
+  Use **Browse font…** to choose a local font file.
+- **Font size (720p reference):** 12–160, scaled proportionally to output height.
+  For example, size 48 becomes 72 at 1080p and 144 at 4K; normal desktop DPI
+  scaling is respected. There is no longer a 2× resolution-scaling ceiling.
+- **Font color** and **Background color:** independent color pickers.
+- **Background opacity:** 0–100%; zero removes the panel while keeping the text.
+- **Reset OSD appearance:** restores the default font, size, white text and
+  75%-opaque black panel without changing your club-night name or video settings.
+
+The background controls affect only the panel behind the OSD, not the video.
+Text keeps safe margins, wraps long titles and shortens overflow to fit.
+Appearance settings are saved automatically in the existing
+`~/.config/mixxx-osd/settings.json` (or the XDG config location), including the
+custom font path. Existing settings files receive the default appearance.
+
+Custom fonts load in the background and must be valid TTF/OTF files no larger
+than 32 MiB. Keep the selected file available for future launches: only its path,
+not a copy of the font, is saved. A missing or invalid file falls back to a
+bundled/previous font with a control-window warning; video keeps playing.
+
 ### Receiver-only mode
 
 Run `mixxx-osd` without switches for the JSON-lines metadata receiver, without
@@ -458,6 +485,10 @@ the executable is `target/release/mixxx-osd`. After building, run
 
 ### Checks and integration tests
 
+- `python3 tests/osd_appearance_smoke.py` checks actual rendered text size/color,
+  panel color/opacity, TTF loading, missing-font fallback and settings restoration
+  using disposable media/configuration. It requires ffmpeg, fontconfig's
+  `fc-match`, a graphical session and libmpv; it does not start Mixxx or open audio.
 - `cargo fmt --check`
 - `cargo clippy --locked --all-targets -- -D warnings`
 - `cargo test --locked`

@@ -1,5 +1,5 @@
 //! Small GUI preferences, separate from authentication and playback state.
-use crate::mixing::DeckVideoSettings;
+use crate::{appearance::OsdAppearance, mixing::DeckVideoSettings};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -22,6 +22,7 @@ pub struct Preferences {
     pub club_night: String,
     pub video_path: String,
     pub deck_videos: [DeckVideoSettings; 4],
+    pub osd: OsdAppearance,
 }
 
 impl Default for Preferences {
@@ -31,6 +32,7 @@ impl Default for Preferences {
             club_night: "Club night".into(),
             video_path: String::new(),
             deck_videos: Default::default(),
+            osd: OsdAppearance::default(),
         }
     }
 }
@@ -145,6 +147,16 @@ impl PreferencesStore {
             return;
         }
         self.current.deck_videos = decks.clone();
+        self.schedule();
+    }
+
+    pub fn remember_osd(&mut self, appearance: &OsdAppearance) {
+        let mut appearance = appearance.clone();
+        appearance.normalize();
+        if self.current.osd == appearance {
+            return;
+        }
+        self.current.osd = appearance;
         self.schedule();
     }
 
@@ -358,5 +370,40 @@ mod tests {
         let store = PreferencesStore::at(fixture.file()).unwrap();
         assert_eq!(store.current().deck_videos, decks);
         assert_eq!(store.current().club_night, "New night");
+    }
+
+    #[test]
+    fn appearance_defaults_and_round_trips_without_losing_other_preferences() {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.file(),
+            br#"{"version":1,"club_night":"Legacy","video_path":"/advert.mp4"}"#,
+        )
+        .unwrap();
+        let mut store = PreferencesStore::at(fixture.file()).unwrap();
+        assert_eq!(store.current().osd, OsdAppearance::default());
+        let style = OsdAppearance {
+            font: crate::appearance::OsdFont::Custom,
+            font_path: "/fonts/Club night.otf".into(),
+            font_size: 80,
+            font_color: [10, 220, 80],
+            background_color: [30, 40, 90],
+            background_opacity: 35,
+        };
+        store.remember_osd(&style);
+        store.remember("New show", "/new-advert.mp4");
+        drop(store);
+        let store = PreferencesStore::at(fixture.file()).unwrap();
+        assert_eq!(store.current().osd, style);
+        assert_eq!(store.current().club_night, "New show");
+        assert_eq!(store.current().video_path, "/new-advert.mp4");
+        drop(store);
+        let mut store = PreferencesStore::at(fixture.file()).unwrap();
+        store.remember_osd(&OsdAppearance::default());
+        drop(store);
+        assert_eq!(
+            PreferencesStore::at(fixture.file()).unwrap().current().osd,
+            OsdAppearance::default()
+        );
     }
 }

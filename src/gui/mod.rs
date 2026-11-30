@@ -1,19 +1,21 @@
 //! Two-window Linux output. The audience window never contains operator controls.
 mod file_picker;
+mod overlay;
 mod video_layer;
 mod window;
 use video_layer::{DeckLayer, VideoFrame};
 
 use crate::{
+    appearance::OsdAppearance,
     media::{PlaybackState, Player},
     mixing::{self, AutoDeck, BlendController, BlendStatus, BlendWeights},
     options::Options,
     preferences::PreferencesStore,
-    receiver::{InputStatus, ReceiverSnapshot},
+    receiver::ReceiverSnapshot,
     synchronization::{FollowConfig, FollowController, FollowDecision, FollowMode, FollowStatus},
 };
-use egui::{Color32, FontId, Pos2, Rect, Vec2};
-use file_picker::{VideoPicker, apply_selection};
+use egui::{Color32, Pos2, Rect, Vec2};
+use file_picker::{FilePicker, apply_selection};
 use glutin::display::GetGlDisplay;
 use std::{
     path::Path,
@@ -118,12 +120,21 @@ pub fn run(options: Options, updates: watch::Receiver<ReceiverSnapshot>) -> Resu
     app.fatal.map_or(Ok(()), Err)
 }
 
+#[derive(Clone, Copy)]
+enum PickerTarget {
+    Video,
+    Font,
+}
+
 struct App {
+    appearance: OsdAppearance,
+    fonts: overlay::FontState,
+    picker_target: PickerTarget,
     deck_mix: bool,
     decks: [AutoDeck; 4],
     follow: FollowConfig,
     preferences: PreferencesStore,
-    file_picker: Option<VideoPicker>,
+    file_picker: Option<FilePicker>,
     output: Option<Output>,
     control: Option<GlWindow>,
     updates: watch::Receiver<ReceiverSnapshot>,
@@ -153,6 +164,12 @@ impl App {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| preferences.current().video_path.clone());
         let branding = preferences.current().club_night.clone();
+        let mut appearance = preferences.current().osd.clone();
+        appearance.normalize();
+        let mut fonts = overlay::FontState::default();
+        if !appearance.font_path.is_empty() {
+            fonts.request(appearance.font_path.clone().into(), false);
+        }
         let error = preferences.take_warning();
         let decks = std::array::from_fn(|index| {
             let mut settings = preferences.current().deck_videos[index].clone();
@@ -170,6 +187,9 @@ impl App {
             offset_ms: options.video_offset_ms.unwrap_or(0),
         };
         Self {
+            appearance,
+            fonts,
+            picker_target: PickerTarget::Video,
             deck_mix: options.deck_mix
                 || (options.sync_midi && options.follow_deck.is_none() && !options.follow_auto),
             decks,
@@ -196,16 +216,34 @@ impl App {
 
     fn remember_preferences(&mut self) {
         self.preferences.remember(&self.branding, &self.path);
+        self.preferences.remember_osd(&self.appearance);
         self.preferences
             .remember_decks(&std::array::from_fn(|index| {
                 self.decks[index].settings.clone()
             }));
     }
 
+    fn apply_fonts(&self) {
+        if let Some(control) = &self.control {
+            self.fonts.apply(&control.egui.egui_ctx);
+        }
+        if let Some(output) = &self.output {
+            self.fonts.apply(&output.graphics.egui.egui_ctx);
+        }
+    }
+
     fn poll_file_picker(&mut self) {
-        let result = self.file_picker.as_mut().and_then(VideoPicker::try_result);
+        let result = self.file_picker.as_mut().and_then(FilePicker::try_result);
         if let Some(result) = result {
             self.file_picker.take();
+            if matches!(self.picker_target, PickerTarget::Font) {
+                match result {
+                    Ok(Some(path)) => self.fonts.request(path, true),
+                    Ok(None) => {}
+                    Err(error) => self.error = Some(error),
+                }
+                return;
+            }
             match result.and_then(|selected| apply_selection(&mut self.path, selected)) {
                 Ok(true) => {
                     self.error = None;
@@ -252,6 +290,7 @@ impl App {
                     .map(|monitor| Fullscreen::Borderless(Some(monitor))),
             );
         let graphics = GlWindow::new(event_loop, attributes, Some(control))?;
+        self.fonts.apply(&graphics.egui.egui_ctx);
         graphics.window.set_cursor_visible(false);
         // SAFETY: graphics owns a live current GL context. Output::drop restores
         // this exact context before dropping Player.
@@ -390,6 +429,7 @@ impl App {
         let mut stop_output = false;
         let mut load = false;
         let mut browse = false;
+        let mut appearance_actions = overlay::Actions::default();
         let mut pause = false;
         let mut stop_video = false;
         let mut quit = false;
@@ -423,6 +463,7 @@ impl App {
                 ui.separator();
                 ui.label("Club-night name");
                 ui.text_edit_singleline(&mut self.branding);
+                appearance_actions = overlay::controls(ui, &mut self.appearance, &self.fonts, self.file_picker.is_some());
                 ui.label("Background / default advert video");
                 ui.horizontal(|ui| {
                     let width =
@@ -593,7 +634,22 @@ impl App {
             eprintln!("Blackout {}.", if self.blackout { "on" } else { "off" });
         }
         if browse {
-            self.file_picker = Some(VideoPicker::open(&control.window, &self.path));
+            self.picker_target = PickerTarget::Video;
+            self.file_picker = Some(FilePicker::open(&control.window, &self.path));
+        } else if appearance_actions.browse {
+            self.picker_target = PickerTarget::Font;
+            self.file_picker = Some(FilePicker::open_font(
+                &control.window,
+                &self.appearance.font_path,
+            ));
+        }
+        if appearance_actions.reset {
+            if matches!(self.picker_target, PickerTarget::Font) {
+                self.file_picker.take();
+            }
+            self.appearance = OsdAppearance::default();
+            self.fonts.reset();
+            self.apply_fonts();
         }
 
         if stop_output {
@@ -676,7 +732,10 @@ impl ApplicationHandler<UserEvent> for App {
             .with_inner_size(LogicalSize::new(720.0, 550.0))
             .with_visible(false);
         match GlWindow::new(event_loop, attributes, None) {
-            Ok(control) => self.control = Some(control),
+            Ok(control) => {
+                self.fonts.apply(&control.egui.egui_ctx);
+                self.control = Some(control);
+            }
             Err(error) => {
                 self.fatal = Some(error);
                 event_loop.exit();
@@ -748,14 +807,16 @@ impl ApplicationHandler<UserEvent> for App {
                 match event {
                     WindowEvent::RedrawRequested => {
                         let snapshot = self.updates.borrow().clone();
-                        if let Err(error) = output.draw(
-                            &snapshot,
-                            &self.branding,
-                            self.blackout,
-                            self.branding_only,
-                            self.deck_mix,
-                            &self.decks,
-                        ) {
+                        if let Err(error) = output.draw(OutputScene {
+                            snapshot: &snapshot,
+                            branding: &self.branding,
+                            blackout: self.blackout,
+                            branding_only: self.branding_only,
+                            deck_mix: self.deck_mix,
+                            decks: &self.decks,
+                            appearance: &self.appearance,
+                            font_family: self.fonts.family(self.appearance.font),
+                        }) {
                             self.error = Some(error);
                             self.stop_output();
                         }
@@ -776,6 +837,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_file_picker();
+        if self.fonts.poll(&mut self.appearance) {
+            self.apply_fonts();
+            self.remember_preferences();
+        }
         self.drive_follow(Instant::now());
         if let Some(error) = self.preferences.take_error() {
             self.error = Some(error);
@@ -826,16 +891,29 @@ struct Output {
     frame_probe: Option<video_layer::FrameProbe>,
 }
 
+struct OutputScene<'a> {
+    snapshot: &'a ReceiverSnapshot,
+    branding: &'a str,
+    blackout: bool,
+    branding_only: bool,
+    deck_mix: bool,
+    decks: &'a [AutoDeck; 4],
+    appearance: &'a OsdAppearance,
+    font_family: egui::FontFamily,
+}
+
 impl Output {
-    fn draw(
-        &mut self,
-        snapshot: &ReceiverSnapshot,
-        branding: &str,
-        blackout: bool,
-        branding_only: bool,
-        deck_mix: bool,
-        decks: &[AutoDeck; 4],
-    ) -> Result<(), String> {
+    fn draw(&mut self, scene: OutputScene<'_>) -> Result<(), String> {
+        let OutputScene {
+            snapshot,
+            branding,
+            blackout,
+            branding_only,
+            deck_mix,
+            decks,
+            appearance,
+            font_family,
+        } = scene;
         let size = self.graphics.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
@@ -1020,7 +1098,14 @@ impl Output {
                         }
                     }
                 }
-                draw_overlay(&painter, rect, snapshot, branding);
+                overlay::draw(
+                    &painter,
+                    rect,
+                    snapshot,
+                    branding,
+                    appearance,
+                    font_family.clone(),
+                );
             }
         });
         self.graphics.clear();
@@ -1092,49 +1177,6 @@ fn track_line(metadata: &crate::metadata::TrackMetadata) -> String {
         (Some(artist), _) => artist.clone(),
         _ => metadata.song.clone().unwrap_or_default(),
     }
-}
-
-fn draw_overlay(painter: &egui::Painter, rect: Rect, snapshot: &ReceiverSnapshot, branding: &str) {
-    let scale = (rect.width() / 1280.0).clamp(0.5, 2.0);
-    let margin = 40.0 * scale;
-    let track = if snapshot.status == InputStatus::Connected {
-        snapshot
-            .metadata
-            .as_ref()
-            .map(track_line)
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let text = match (branding.trim().is_empty(), track.is_empty()) {
-        (false, false) => format!("{}\n{track}", branding.trim()),
-        (false, true) => branding.trim().to_owned(),
-        (true, false) => track,
-        (true, true) => return,
-    };
-    let galley = painter.layout(
-        text,
-        FontId::proportional(28.0 * scale),
-        Color32::WHITE,
-        (rect.width() - 2.0 * margin).max(1.0),
-    );
-    let available_height = (rect.height() * 0.35).max(1.0);
-    let height = galley.size().y.min(available_height);
-    let position = Pos2::new(rect.left() + margin, rect.bottom() - margin - height);
-    let panel = Rect::from_min_size(
-        position - Vec2::splat(12.0 * scale),
-        Vec2::new(
-            (galley.size().x + 24.0 * scale).min(rect.width()),
-            height + 24.0 * scale,
-        ),
-    );
-    painter.rect_filled(panel, 4.0, Color32::from_black_alpha(190));
-    painter
-        .with_clip_rect(Rect::from_min_size(
-            position,
-            Vec2::new(rect.width() - margin, height),
-        ))
-        .galley(position, galley, Color32::WHITE);
 }
 
 #[cfg(test)]

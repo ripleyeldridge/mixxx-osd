@@ -1124,6 +1124,7 @@ dependencies = [
 name = "mixxx-osd"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "alsa",
  "base64",
  "egui",

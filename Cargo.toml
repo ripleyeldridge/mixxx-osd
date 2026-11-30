@@ -6,6 +6,7 @@ rust-version = "1.85"
 description = "Local Icecast metadata receiver for Mixxx projector visuals"
 
 [dependencies]
+ab_glyph = "0.2.32"
 alsa = "0.9.1"
 base64 = "0.22"
 egui = "=0.31.1"
