@@ -281,17 +281,6 @@ the credential through your environment/secret manager; `MIXXX_OSD_PORT` changes
 the compatibility listener port. Those variables are ignored in MIDI-only mode.
 Do not put real credentials in command-line arguments or checked-in files.
 
-### Upgrading from mixxosd
-
-The application and executable are now named `mixxx-osd`, and the project
-directory is `/home/estrangelace/Projects/mixxx-osd`.
-**For Icecast compatibility only**, change the broadcast mount to `/mixxx-osd`.
-The port remains `18765`. If an existing password file is found under
-`~/.config/mixxosd/source-password` (or the equivalent XDG config directory),
-it is reused unless a new-name credential already exists. No password reset is
-needed. Legacy `MIXXOSD_PORT` and `MIXXOSD_PASSWORD` variables remain accepted;
-the new `MIXXX_OSD_*` variables take precedence when both are present.
-
 ## Mixxx setup
 
 Normal automatic operation uses **one controller feed** for files, timing,
