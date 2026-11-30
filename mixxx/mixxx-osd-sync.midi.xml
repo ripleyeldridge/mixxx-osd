@@ -3,7 +3,7 @@
     <info>
         <name>mixxx-osd Position Sync (read-only)</name>
         <author>mixxx-osd</author>
-        <description>Reports deck file identity, source positions and mixer contributions to mixxx-osd. Does not control playback or audio.</description>
+        <description>Reports deck file identity, source positions, track metadata and mixer contributions to mixxx-osd. Does not control playback or audio.</description>
     </info>
     <controller id="mixxx-osd Sync">
         <scriptfiles>

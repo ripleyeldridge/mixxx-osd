@@ -80,7 +80,7 @@ def main():
             environment.pop("WAYLAND_SOCKET", None)
         advert = Path(directory) / "missing-advert.mp4" if args.missing_advert else clip
         app = subprocess.Popen([
-            str(root / "target/debug/mixxx-osd"), "--gui", "--windowed", "--video", str(advert),
+            str(root / "target/debug/mixxx-osd"), "--gui", "--icecast", "--windowed", "--video", str(advert),
             *(["--sync-midi"] if args.sync_midi else []),
             *(["--follow-auto"] if args.follow_auto else ["--follow-deck", "1"] if args.follow else []),
             *(["--auto-video"] if args.deck_mix else []),

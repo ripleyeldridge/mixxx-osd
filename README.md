@@ -1,8 +1,10 @@
 # mixxx-osd
 
-A Rust companion for Mixxx projector visuals. It includes a local Icecast metadata
-receiver and synchronized two-window video output using **embedded libmpv**. OBS, an
-external Icecast server and the mpv executable are not required.
+A Rust companion for Mixxx projector visuals, with synchronized two-window video
+and a read-only MIDI feed carrying file identity, timing and track metadata.
+Playback uses **embedded libmpv**. OBS, Live Broadcasting, an external Icecast
+server and the mpv executable are not required. An optional Icecast receiver is
+retained for compatibility with older Mixxx setups.
 
 ## Run
 
@@ -11,8 +13,9 @@ Start the built or installed executable **before starting the patched Mixxx from
 `mixxx-osd --gui --auto-video`
 
 This opens the control window and enables the MIDI bridge for automatic file
-detection, deck synchronization and video crossfades. The built-in receiver also
-starts for the broadcast artist/title overlay. Use `mixxx-osd --help` for options.
+detection, deck synchronization, artist/title overlays and video crossfades.
+It opens no Icecast listener and reads/creates no broadcast password. Use
+`mixxx-osd --help` for options.
 Close the control window or press Ctrl-C to stop.
 
 The examples assume `mixxx-osd` is on your `PATH`. If running directly from this
@@ -60,7 +63,7 @@ Disconnected metadata is hidden immediately; club branding continues.
 
 Controls support load/restart, pause/resume, stop video, stop output, branding-only
 and blackout. Closing the audience window or pressing Escape **while it is
-focused** stops projection but leaves the controls/receiver running. Close the
+focused** stops projection but leaves the controls and MIDI feed running. Close the
 control window or press Ctrl-C to quit. Videos loop in free-play mode; following
 disables independent looping. Audio and subtitles are always disabled, and Mixxx
 remains responsible for sound.
@@ -117,26 +120,30 @@ than 32 MiB. Keep the selected file available for future launches: only its path
 not a copy of the font, is saved. A missing or invalid file falls back to a
 bundled/previous font with a control-window warning; video keeps playing.
 
-### Receiver-only mode
+### Headless and Icecast compatibility modes
 
-Run `mixxx-osd` without switches for the JSON-lines metadata receiver, without
-creating windows or loading libmpv. Add `--sync-midi` for headless timing/file
-reports: `mixxx-osd --sync-midi`.
+Run `mixxx-osd --sync-midi` for headless file/timing/track metadata JSON snapshots.
+It opens no windows, video player, TCP listener or broadcast credential.
 
-The receiver listens on `127.0.0.1:18765` by default. It generates an
-owner-readable credential file at `$XDG_CONFIG_HOME/mixxx-osd/source-password`
-(normally `~/.config/mixxx-osd/source-password`). Open that file privately to copy
-the password into Mixxx; the application never prints its contents.
+Use `mixxx-osd --icecast` for the legacy JSON-lines broadcast receiver, or add
+`--icecast` to graphical operation when broadcast-selected captions are desired:
+`mixxx-osd --gui --auto-video --icecast`. Explicit Icecast mode uses broadcast
+captions even when MIDI is also supplying file identity and timing. The original
+no-argument headless `mixxx-osd` command remains an Icecast receiver for older scripts.
 
-Alternatively, supply `MIXXX_OSD_PASSWORD` through your environment/secret manager.
+**Only Icecast mode** listens on `127.0.0.1:18765` and uses a credential file at
+`$XDG_CONFIG_HOME/mixxx-osd/source-password` (normally
+`~/.config/mixxx-osd/source-password`). Open that file privately when configuring
+Mixxx; the application never prints its contents. `MIXXX_OSD_PASSWORD` can supply
+the credential through your environment/secret manager; `MIXXX_OSD_PORT` changes
+the compatibility listener port. Those variables are ignored in MIDI-only mode.
 Do not put real credentials in command-line arguments or checked-in files.
-`MIXXX_OSD_PORT` changes the listen port; update the Mixxx connection to match.
 
 ### Upgrading from mixxosd
 
 The application and executable are now named `mixxx-osd`, and the project
 directory is `/home/estrangelace/Projects/mixxx-osd`.
-**Change the mount in Mixxx's broadcasting connection to `/mixxx-osd`.**
+**For Icecast compatibility only**, change the broadcast mount to `/mixxx-osd`.
 The port remains `18765`. If an existing password file is found under
 `~/.config/mixxosd/source-password` (or the equivalent XDG config directory),
 it is reused unless a new-name credential already exists. No password reset is
@@ -144,6 +151,21 @@ needed. Legacy `MIXXOSD_PORT` and `MIXXOSD_PASSWORD` variables remain accepted;
 the new `MIXXX_OSD_*` variables take precedence when both are present.
 
 ## Mixxx setup
+
+Normal automatic operation uses **one controller feed** for files, timing,
+mixer contributions and artist/title/album/year. Use the latest metadata-enabled
+patched Mixxx build and updated mapping below. Start mixxx-osd first, enable the
+**mixxx-osd Sync** controller, and load/play a track. Detected paths, advancing
+positions and **Track info: controller MIDI · deck N** confirm readiness.
+
+**Live Broadcasting is not required.** If you previously created a local
+broadcast profile solely for mixxx-osd, disable that profile to avoid connection
+retry warnings. Leave any unrelated radio/streaming profiles alone. This app does
+not change your live broadcasting, library or audio configuration automatically.
+
+### Optional Icecast compatibility setup
+
+Only follow this section when explicitly launching with `--icecast`.
 
 In Preferences → Live Broadcasting, add a connection:
 
@@ -164,29 +186,16 @@ Audio is continuously drained and discarded, never decoded, played, recorded or
 relayed. No separate Icecast installation or internet connection is needed.
 Mixxx configuration is not modified automatically.
 
-### Two feeds, two readiness checks
+## Mixxx file, timing and metadata feed
 
-- **Files, position and crossfades:** launch with `--gui --auto-video` and enable
-  the **mixxx-osd Sync** controller mapping in the patched Mixxx. Detected paths
-  and advancing deck positions confirm this feed is working.
-- **Displayed artist/title:** enable the local broadcasting connection above,
-  enable dynamic Ogg metadata and UTF-8, and disable custom/static metadata.
-
-“Mixxx connected” confirms only the broadcast connection. It does not prove the
-MIDI file feed is enabled or that track metadata has arrived. If the title is
-missing, check broadcasting metadata; if detected paths/positions are missing,
-check the startup switches and controller mapping. A desktop launcher should use
-`mixxx-osd --gui --auto-video`, not just `mixxx-osd --gui`.
-
-## Mixxx file identity and position tracking
-
-This feed reports deck positions. Stock Mixxx supports legacy following;
-**automatic file loading requires the patched build described below**.
-Ordinary Icecast artist/title updates do not include the deck playhead. The
-application adds a read-only timing-metadata feed through a virtual ALSA MIDI port
-created inside this application. A small controller mapping runs inside Mixxx.
-Stock Mixxx supports numeric timing; automatic file detection additionally needs
-the patched Mixxx build. No external bridge program is needed.
+The controller mapping reports up to four decks through the application's virtual
+ALSA MIDI port. The current patched API provides file identity and track tags
+from the loaded Mixxx track, including metadata edited in Mixxx. No separate
+bridge program, file-tag rescanning, database polling or audio broadcast is needed.
+Stock Mixxx still supports legacy numeric timing, and earlier patched builds
+support v3 file identity, but MIDI captions require the new metadata API and v4
+mapping. The control window explains when an update is needed; `--icecast` remains
+an opt-in compatibility alternative.
 
 ### One-time setup (native Linux Mixxx 2.5+)
 
@@ -203,22 +212,35 @@ the patched Mixxx build. No external bridge program is needed.
 4. Keep your normal controller and audio setup unchanged. Play a track on deck 1.
    The laptop controls should show a MIDI position section with the reported
    source position, duration, play/pause state and nominal speed for each deck.
-5. Continue using the existing local Icecast connection for artist/title.
-   Position telemetry works independently of whether broadcasting is enabled.
+5. Leave Live Broadcasting off for this workflow. The MIDI feed supplies the
+   displayed artist/title too, including for audio-only tracks shown over the advert.
 
 Start the app before Mixxx so the virtual controller is present during device
 discovery. If it is missing after restarting the app, reopen controller settings
 or restart Mixxx during rehearsal. There is no automatic MIDI device/mapping
 installation or guaranteed hotplug reconnection yet.
 
-The `--sync-midi` flag works in receiver-only mode too. JSON snapshots gain a
-`position` object with `status`, `source`, optional `error`, and four deck slots.
-Each populated slot includes `deck`, `loaded`, `playing`, `position_ms`,
-`duration_ms`, `rate_x10000`, `session`, `sequence`, optional `contribution`, and
-`stale`. Patched v3 reports also include `identity` with `path`, `track_id` and
-`generation`. Without the flag, status is
-`disabled`; no ALSA sequencer port or MIDI reader thread is created.
-If MIDI setup fails, status is `unavailable`; video and Icecast metadata still run.
+`mixxx-osd --sync-midi` exposes the same snapshots as JSON lines. Each deck
+includes timing, optional mixer contribution, independent `identity` and
+`metadata` fields. v4 metadata includes artist, title, album and year; v3 identity
+includes path, track ID and load generation. Top-level `origin: "midi"`,
+`metadata_deck` and selected `metadata` identify the current OSD source.
+Without MIDI input its position status is `disabled`; setup errors are reported
+as `unavailable` without stopping independent advert playback.
+
+### Caption selection and metadata edits
+
+The caption follows the highest estimated contribution among fresh, playing
+decks, including audio-only sources. Near ties retain the existing deck; a
+challenger must lead by more than five percentage points for about 200 ms.
+An initially ambiguous tie, all-paused/closed/ended/empty decks, unknown mixer
+weights or stale loaded-deck timing clears the track line, retaining club branding.
+These are fader estimates, not measured audio power.
+
+Tags are separate from path/track ID/load generation. Editing artist/title/album/
+year updates subsequent packets and the selected caption without advancing video
+revision or restarting playback. The current overlay displays artist/title;
+album/year are available in the metadata snapshots for consumers.
 
 ### What is reported
 
@@ -233,13 +255,13 @@ If MIDI setup fails, status is `unavailable`; video and Icecast metadata still r
   The last reported number remains visible and explicitly stale.
 - `rate_x10000 / 10000` is the nominal slider speed, including slider orientation
   and reverse. It is not the actual instantaneous scratching or pitch-bend speed.
-- Deck slots are explicit: the title reported by Icecast is **not automatically
-  associated with a deck**, and mixer contributions are estimates, not measured audio power.
+- File identity, timing and tags are associated with the explicit report deck;
+  video selection never matches editable artist/title strings.
 - Duration is bounded to 24 hours per track and up to four decks are reported.
 
 The mapping never writes Mixxx controls and the application never sends MIDI
 commands to Mixxx. The port advertises duplex capabilities for controller
-discovery only. Messages use bounded v1/v2 timing or v3 identity SysEx packets with
+discovery only. Messages use bounded v1/v2 timing, v3 identity or v4 metadata packets with
 a checksum, session nonce and sequence number. Invalid, duplicate and out-of-order
 packets are ignored. The feed is local and read-only, not an authenticated MIDI
 security boundary; other local sequencer clients could send timing reports.
@@ -267,7 +289,8 @@ plus the updated `mixxx/mixxx-osd-sync.js` mapping. In this checkout, the patche
 Mixxx executable is `../mixxx/build-osd/mixxx`; use that rather than the unpatched
 system Mixxx. Stock Mixxx still
 supports timing and legacy single-video following, but cannot identify files;
-the control window explains this instead of guessing from artist/title.
+the control window explains this instead of guessing from artist/title. Both the
+metadata-enabled native API and current mapping are required for MIDI captions.
 
 ### Workflow
 
@@ -307,6 +330,9 @@ can still be enabled after disabling **Automatically play Mixxx videos**.
 The patch is in the provided `../mixxx` source checkout, branch
 `osd/file-identity`. It adds the read-only scripting method
 `engine.getTrackFileInfo("[Channel1]")`, returning `{path, trackId, generation}`.
+The new `engine.getTrackMetadata("[Channel1]")` returns those same identity fields
+plus `artist`, `title`, `album`, and `year`, copied together from the loaded track's
+metadata. The original three-field API remains unchanged for older mappings.
 The path and library ID are strings; the generation is a session-local 28-bit
 counter. A single locked `PlayerInfo` snapshot supplies all fields. Metadata
 edits/redundant registrations preserve it; actual track changes and unload/reload
@@ -320,7 +346,7 @@ headers/library for the application. From this repository use:
 
 - `cmake -S ../mixxx -B ../mixxx/build-osd -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON`
 - `cmake --build ../mixxx/build-osd --parallel 4`
-- `ctest --test-dir ../mixxx/build-osd -R '^ControllerScriptEngineLegacyTrackFileInfoTest\.' --output-on-failure`
+- `ctest --test-dir ../mixxx/build-osd -R '^ControllerScriptEngineLegacyTrack(FileInfo|Metadata)Test\.' --output-on-failure`
   uses the upstream test working directory and offscreen Qt configuration.
 
 Rehearse with a **separate settings directory and a disposable/copy library**,
@@ -333,12 +359,13 @@ instances sharing the same library or sound devices.
 
 ### Protocol and operational limits
 
-Patched Mixxx plus the new mapping sends v3 packets carrying timing, weights,
-load generation, decimal track ID and a bounded UTF-8 path together. The mapping
+Patched Mixxx plus the new mapping sends v4 packets carrying timing, weights,
+load generation, decimal track ID, bounded UTF-8 path and independent display tags. The mapping
 checks identity before/after reading numeric controls and skips inconsistent
 samples. Paths are limited to 4096 UTF-8 bytes and MIDI-safe packed; packet length,
 UTF-8, checksum, numeric bounds, local absolute paths, session and sequence are
-validated. v1/v2 decoding remains supported for legacy following. Only local
+validated. Each metadata field is capped at 1024 UTF-8 bytes; controls are removed
+and truncation respects UTF-8 boundaries. v1/v2/v3 decoding remains supported. Only local
 regular video files are opened, with audio, scripts and networking disabled.
 
 The feed is local MIDI, **not an authenticated file-opening interface**. With
@@ -350,8 +377,9 @@ audio-only MP4s produce a clear error and use the advert.
 Up to five silent software decoders may run. Rehearse CPU/GPU load with local,
 seek-friendly 720p/1080p media before live use. Mixer weights estimate fader
 contribution, not sound power; custom curves/EQ/gain/silence/external routing may
-differ. The OSD is drawn once and still uses Mixxx's broadcast title/artist, so
-its title changeover can differ from the visual blend.
+differ. The OSD is drawn once and uses the selected MIDI deck's artist/title by
+default; caption hysteresis can slightly delay a title change during the blend.
+Explicit `--icecast` mode instead uses Mixxx's broadcast-selected caption.
 
 ## Legacy single-video following (stock Mixxx)
 
@@ -365,6 +393,7 @@ start-time difference or display delay, not a different song arrangement.
 
 1. Start `mixxx-osd --gui --sync-midi`, with the working controller mapping enabled
    in Mixxx. Disable **Automatically play Mixxx videos** for this legacy mode.
+   For captions with older Mixxx/mappings, also launch with `--icecast`.
 2. Browse to the matching video and start a windowed test output first.
 3. Enable **Follow Mixxx**, select **Deck 1**, then play/pause/seek deck 1 in Mixxx.
    The control window shows the active deck, target time, observed video time and
@@ -399,8 +428,8 @@ and other routing can differ. Use explicit deck selection when in doubt.
 The old v1 mapping still supports explicit deck following. Without mixer weights,
 Auto can choose a single playing deck but holds when several are playing; it
 cannot tell a headphone-only deck from an audible one. The broadcast title/OSD
-also remains separate from the chosen deck—matching per-deck titles are not
-available in these numeric reports.
+uses MIDI tags when available; older numeric-only reports need the explicit
+`--icecast` compatibility receiver for broadcast captions.
 
 ### Synchronization behaviour and safety
 
@@ -433,7 +462,9 @@ a full set-length run remain live qualification tasks.
 
 ## Library and protocol
 
-`Receiver::bind(ReceiverConfig::new(password)?)` creates the listener.
+`PositionPublisher::standalone()` supplies shared MIDI snapshots without a
+listener or credential. `Receiver::bind(ReceiverConfig::new(password)?)` creates
+the optional Icecast compatibility listener.
 `subscribe()` returns a Tokio watch receiver containing the latest
 `ReceiverSnapshot`; `run(shutdown_future)` serves until shutdown and cancels all
 active connections. Snapshot fields contain connection status, a session number,
@@ -469,7 +500,8 @@ HTTP errors without logging credentials.
 
 The patched Mixxx-to-OSD workflow has been tested with actual file detection,
 advancing playheads, mixer-driven video crossfades, natural-EOF advert recovery,
-and real broadcast artist/title overlays. Native Wayland/X11 playback has also
+and MIDI artist/title overlays with broadcasting disabled. Explicit Icecast
+caption compatibility is tested separately. Native Wayland/X11 playback has also
 been smoke-tested. Physical HDMI recovery and a full club-length rehearsal remain
 hardware-specific checks.
 
@@ -522,19 +554,21 @@ failed audio-only MP4 recovery, normal finish, unload and stale fallback. A
 debug-only opt-in framebuffer probe checks actual red/blue/green and intermediate
 crossfade pixels, including a final red advert rather than a black screen.
 Add `--missing-advert` to verify black/branding fallback without blocking decks.
-That test uses synthetic MIDI. `python3 tests/mixxx_integration.py` instead starts
-the actual patched `../mixxx/build-osd/mixxx` with generated tagged MP4s and a fresh
-disposable library. It verifies that the installed mapping files match this
-repository, copies them into the disposable configuration, and uses a separate
-test driver to operate only that Mixxx instance. Mixxx's internal network clock
-runs with no hardware outputs; all broadcasting stays on loopback.
-The test checks actual file identities, advancing playheads, decoded crossfade
-pixels, natural-EOF advert return before unloading, and real Ogg/Icecast
-artist/title updates rendered as OSD text. Sanitized logs and application-only
-PPM frame captures are retained under `target/gui-smoke/`; temporary credentials,
-settings and the test library are deleted. Nothing changes live Mixxx settings.
-Native libshout's identical repeated `charset=UTF-8` query hint is supported;
-conflicting charsets and other duplicate query fields remain rejected.
+That test uses synthetic MIDI and explicitly enables Icecast only for its
+synthetic metadata fixtures. `python3 tests/mixxx_integration.py` instead starts
+the actual patched Mixxx with generated tagged MP4s, a unique test-only MIDI
+endpoint and a fresh disposable library. It copies the current repository mapping
+into disposable settings, leaving installed mappings/live apps untouched.
+The default test disables broadcasting, holds the configured Icecast port open,
+and verifies real MIDI artist/title OSD pixels, advancing playheads, crossfades,
+EOF advert recovery before unloading, caption clearing, and absence of a TCP
+listener/password file. `python3 tests/mixxx_integration.py --icecast` separately
+checks the explicit broadcast compatibility path. Mixxx's internal network clock
+runs with no hardware audio outputs. Sanitized logs and application-only PPM
+captures stay under `target/gui-smoke/`; temporary settings/library/credentials
+are deleted. No live user configuration is changed.
+Native libshout's repeated identical `charset=UTF-8` hint remains supported in
+compatibility mode; conflicting/other duplicate fields are rejected.
 Add `--x11` to force the X11 path and request a resize with xdotool.
 The optional `--capture` option saves screenshots under `target/gui-smoke/`
 using ImageMagick, but can reproduce the Mesa/XWayland stall noted above.

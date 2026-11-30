@@ -12,6 +12,30 @@ struct Fixture {
     child: Option<Child>,
 }
 
+#[test]
+fn midi_startup_ignores_broadcast_credentials_and_port_configuration() {
+    let mut fixture = Fixture::new();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut command = fixture.command();
+    command
+        .arg("--sync-midi")
+        .env(
+            "MIXXX_OSD_PORT",
+            listener.local_addr().unwrap().port().to_string(),
+        )
+        .env("MIXXX_OSD_PASSWORD", "");
+    fixture.launch_command(command);
+    fixture.stop();
+    assert!(!fixture.directory.join("mixxx-osd/source-password").exists());
+    let mut command = fixture.command();
+    command
+        .arg("--sync-midi")
+        .env("MIXXX_OSD_PORT", "not-a-port");
+    fixture.launch_command(command);
+    fixture.stop();
+    assert!(!fixture.directory.join("mixxx-osd").exists());
+}
+
 impl Fixture {
     fn new() -> Self {
         let mut random = [0; 8];

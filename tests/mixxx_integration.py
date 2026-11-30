@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Opt-in actual Mixxx -> MIDI/Icecast -> native OSD integration, no audio devices."""
+"""Opt-in actual Mixxx -> MIDI metadata (or explicit Icecast) -> OSD, no audio devices."""
+import argparse
 import ctypes as c
 import ctypes.util
-import hashlib
 import http.client
 import base64
 import json
@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -24,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MIXXX = ROOT.parent / "mixxx/build-osd/mixxx"
 
 
-def midi_name():
+def midi_name(needle):
     class Info(c.Structure):
         _fields_ = [("version", c.c_int), ("interface", c.c_char_p),
                     ("name", c.c_char_p), ("input", c.c_int),
@@ -37,7 +38,7 @@ def midi_name():
         names = [pm.Pm_GetDeviceInfo(i).contents.name.decode()
                  for i in range(pm.Pm_CountDevices())
                  if pm.Pm_GetDeviceInfo(i).contents.input
-                 and b"mixxx-osd Sync" in pm.Pm_GetDeviceInfo(i).contents.name]
+                 and needle.encode() in pm.Pm_GetDeviceInfo(i).contents.name]
         assert len(names) == 1, f"Expected one OSD MIDI device: {names}"
         return names[0].replace(" ", "_").replace("/", "_").replace("\\", "_")
     finally:
@@ -45,6 +46,9 @@ def midi_name():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--icecast", action="store_true", help="test explicit broadcast compatibility instead of the default single MIDI feed")
+    args = parser.parse_args()
     assert MIXXX.is_file(), "Build the patched Mixxx first"
     subprocess.run(["cargo", "build", "--locked", "--manifest-path",
                     str(ROOT / "Cargo.toml")], check=True)
@@ -80,6 +84,14 @@ def main():
                            XDG_CONFIG_HOME=str(directory / "config"),
                            MIXXX_OSD_TEST_FRAME_PROBE="1",
                            MIXXX_OSD_TEST_CAPTURE_DIR=str(artifacts))
+        endpoint = "OSD Integration " + secrets.token_hex(4)
+        environment["MIXXX_OSD_TEST_MIDI_NAME"] = endpoint
+        blocked_port = socket.socket()
+        blocked_port.bind(("127.0.0.1", 0))
+        blocked_port.listen()
+        if not args.icecast:
+            environment["MIXXX_OSD_PORT"] = str(blocked_port.getsockname()[1])
+            environment["MIXXX_OSD_PASSWORD"] = ""
         processes = []
         logs = {"osd": [], "mixxx": []}
         threads = []
@@ -109,17 +121,14 @@ def main():
 
         try:
             osd = start("osd", [str(ROOT / "target/debug/mixxx-osd"), "--gui",
-                               "--windowed", "--auto-video", "--video", str(clips[0])],
+                               "--windowed", "--auto-video", "--video", str(clips[0]),
+                               *(["--icecast"] if args.icecast else [])],
                         environment)
             wait(lambda: "Video frame rendered" in text("osd"), "OSD advert")
-            port = int(re.search(r"Listening on 127\.0\.0\.1:(\d+)", text("osd"))[1])
-            name = midi_name()
-            installed = Path.home() / ".mixxx/controllers"
+            port = int(re.search(r"Listening on 127\.0\.0\.1:(\d+)", text("osd"))[1]) if args.icecast else None
+            name = midi_name(endpoint)
             for filename in ("mixxx-osd-sync.js", "mixxx-osd-sync.midi.xml"):
-                assert hashlib.sha256((installed / filename).read_bytes()).digest() == \
-                    hashlib.sha256((ROOT / "mixxx" / filename).read_bytes()).digest(), \
-                    "Installed mapping is not current"
-                shutil.copy2(installed / filename, controllers / filename)
+                shutil.copy2(ROOT / "mixxx" / filename, controllers / filename)
             mapping = ET.parse(controllers / "mixxx-osd-sync.midi.xml")
             ET.SubElement(mapping.find("./controller/scriptfiles"), "file",
                           filename="integration-driver.js", functionprefix="OsdIntegration")
@@ -144,7 +153,7 @@ OsdIntegration.init = function () {
                 !engine.getValue("[Channel1]", "track_loaded") ||
                 !engine.getValue("[Channel2]", "track_loaded")) { return; }
             OsdIntegration.started = Date.now();
-            engine.setValue("[Shoutcast]", "enabled", 1);
+            engine.setValue("[Shoutcast]", "enabled", OSD_ICECAST_TEST ? 1 : 0);
             engine.setValue("[Channel1]", "play", 1);
             console.log("OSD_INTEGRATION_STARTED " + JSON.stringify([first, second]));
         }
@@ -162,6 +171,8 @@ OsdIntegration.init = function () {
             console.log("OSD_INTEGRATION_STATE " + JSON.stringify({
                 elapsed: elapsed, first: first, second: second,
                 playing: engine.getValue("[Channel2]", "play"),
+                broadcasting: engine.getValue("[Shoutcast]", "enabled"),
+                tags: engine.getTrackMetadata("[Channel2]"),
                 position: engine.getValue("[Channel2]", "playposition")
             }));
         }
@@ -179,7 +190,7 @@ OsdIntegration.init = function () {
 OsdIntegration.shutdown = function () {
     if (OsdIntegration.timer) { engine.stopTimer(OsdIntegration.timer); }
 };
-""")
+""".replace("var OsdIntegration =", "var OSD_ICECAST_TEST = " + str(args.icecast).lower() + ";\nvar OsdIntegration ="))
             (settings / "soundconfig.xml").write_text(
                 '<SoundManagerConfig api="None" samplerate="44100" latency="5" '
                 'sync_buffers="2" force_network_clock="1" deck_count="2"/>')
@@ -204,25 +215,26 @@ OsdIntegration.shutdown = function () {
                     database.execute("INSERT OR REPLACE INTO settings(name, value) VALUES (?, ?)",
                                      (key, str(version)))
                 database.execute("INSERT INTO directories(directory) VALUES (?)", (str(library_root),))
-            profile = ET.Element("BroadcastProfile")
-            values = {
-                "ProfileName": "OSD Integration", "SecureCredentialsStorage": 0,
-                "Enabled": 1, "Host": "127.0.0.1", "Port": port,
-                "Servertype": "Icecast2", "Login": "source",
-                "Password": os.environ["MIXXX_OSD_PASSWORD"], "Mountpoint": "/mixxx-osd",
-                "Format": "OggVorbis", "Bitrate": 64, "Channels": 2,
-                "EnableMetadata": 0, "MetadataCharset": "UTF-8",
-                "MetadataFormat": "$artist - $title", "OggDynamicUpdate": 1,
-                "StreamName": "OSD Integration", "StreamDesc": "Disposable local test",
-                "StreamGenre": "Test", "StreamPublic": 0, "EnableReconnect": 1,
-                "LimitReconnects": 1, "MaximumRetries": 3,
-                "NoDelayFirstReconnect": 1, "ReconnectFirstDelay": 0, "ReconnectPeriod": 1,
-            }
-            for key, value in values.items():
-                ET.SubElement(profile, key).text = str(value)
-            profile_file = profiles / "Integration.bcp.xml"
-            profile_file.write_bytes(b'<!DOCTYPE broadcastprofile>\n' + ET.tostring(profile))
-            os.chmod(profile_file, 0o600)
+            if args.icecast:
+                profile = ET.Element("BroadcastProfile")
+                values = {
+                    "ProfileName": "OSD Integration", "SecureCredentialsStorage": 0,
+                    "Enabled": 1, "Host": "127.0.0.1", "Port": port,
+                    "Servertype": "Icecast2", "Login": "source",
+                    "Password": os.environ["MIXXX_OSD_PASSWORD"], "Mountpoint": "/mixxx-osd",
+                    "Format": "OggVorbis", "Bitrate": 64, "Channels": 2,
+                    "EnableMetadata": 0, "MetadataCharset": "UTF-8",
+                    "MetadataFormat": "$artist - $title", "OggDynamicUpdate": 1,
+                    "StreamName": "OSD Integration", "StreamDesc": "Disposable local test",
+                    "StreamGenre": "Test", "StreamPublic": 0, "EnableReconnect": 1,
+                    "LimitReconnects": 1, "MaximumRetries": 3,
+                    "NoDelayFirstReconnect": 1, "ReconnectFirstDelay": 0, "ReconnectPeriod": 1,
+                }
+                for key, value in values.items():
+                    ET.SubElement(profile, key).text = str(value)
+                profile_file = profiles / "Integration.bcp.xml"
+                profile_file.write_bytes(b'<!DOCTYPE broadcastprofile>\n' + ET.tostring(profile))
+                os.chmod(profile_file, 0o600)
             mixxx_environment = environment.copy()
             mixxx_environment.update(QT_QPA_PLATFORM="offscreen", PULSE_SERVER="unix:/nonexistent",
                                      JACK_NO_START_SERVER="1")
@@ -232,11 +244,13 @@ OsdIntegration.shutdown = function () {
                 str(clips[1]), str(clips[2]),
             ], mixxx_environment)
             wait(lambda: "OSD_INTEGRATION_DRIVER_READY" in text("mixxx"),
-                 "actual installed mapping and test driver")
+                 "current mapping and isolated test driver")
             metadata = []
             authorization = "Basic " + base64.b64encode(
                 ("source:" + os.environ["MIXXX_OSD_PASSWORD"]).encode()).decode()
             def finished():
+                if not args.icecast:
+                    return "OSD_INTEGRATION_DONE" in text("mixxx")
                 connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
                 try:
                     connection.request("GET", "/status-json.xsl",
@@ -272,14 +286,26 @@ OsdIntegration.shutdown = function () {
             assert any(state["position"] > 0.5 for state in states), "real playhead did not advance"
             assert any(state["elapsed"] > 13.5 and not state["playing"] for state in states), "natural EOF not observed"
             for title in ("Integration Blue Track", "Integration Green Track"):
-                assert any(source.get("title") == title and source.get("artist") == "OSD Integration Artist"
-                           for source in metadata), "actual broadcast metadata missing: " + title
+                if args.icecast:
+                    assert any(source.get("title") == title and source.get("artist") == "OSD Integration Artist"
+                               for source in metadata), "actual broadcast metadata missing: " + title
                 assert any(f'title="{title}"' in line and
                            int(re.search(r"white_pixels=(\d+)", line)[1]) > 500
                            for _, line in logs["osd"] if line.startswith("Overlay probe:")), \
                     "OSD text was not rendered: " + title
-            print("PASS: patched Mixxx native playback -> installed mapping -> actual MIDI -> OSD video and advert recovery.")
-            print("PASS: actual Mixxx Ogg/Icecast artist/title updates -> rendered OSD text pixels.")
+            print("PASS: patched Mixxx native playback -> current mapping -> actual MIDI -> OSD video and advert recovery.")
+            if args.icecast:
+                print("PASS: explicit legacy Icecast captions still render from actual Mixxx broadcasting.")
+            else:
+                assert all(not state["broadcasting"] for state in states), "broadcasting was enabled"
+                assert "Listening on" not in text("osd")
+                assert "Icecast disabled" in text("osd")
+                assert not list((directory / "config").rglob("source-password")), "MIDI mode created a broadcast credential"
+                assert any('artist="OSD Integration Artist"' in line and 'metadata_deck=Some(' in line
+                           for _, line in logs["osd"]), "native MIDI artist/deck caption missing"
+                final_overlay = [line for _, line in logs["osd"] if line.startswith("Overlay probe:")][-1]
+                assert 'title=""' in final_overlay, "ended decks left an obsolete track caption"
+                print("PASS: actual MIDI metadata renders with broadcasting disabled, no receiver/credential, and occupied Icecast port; EOF clears captions.")
             # Preserve sanitized diagnostics only; never copy settings/credentials.
         finally:
             for process in reversed(processes):
@@ -292,11 +318,12 @@ OsdIntegration.shutdown = function () {
                         process.wait(timeout=5)
             for thread in threads:
                 thread.join(timeout=2)
+            blocked_port.close()
             for label in logs:
                 credential = os.environ["MIXXX_OSD_PASSWORD"]
                 encoded = base64.b64encode(("source:" + credential).encode()).decode()
                 sanitized = text(label).replace(credential, "[redacted]").replace(encoded, "[redacted]")
-                (artifacts / ("actual-mixxx-" + label + ".log")).write_text(sanitized)
+                (artifacts / ("actual-mixxx-" + ("icecast-" if args.icecast else "midi-") + label + ".log")).write_text(sanitized)
 
 
 if __name__ == "__main__":

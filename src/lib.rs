@@ -1,6 +1,7 @@
-//! A local metadata sink, not an audio player or a full Icecast server.
+//! Silent Mixxx-driven projector video and overlays, with optional Icecast compatibility.
 
 pub mod appearance;
+mod captions;
 pub mod gui;
 pub mod media;
 pub mod metadata;

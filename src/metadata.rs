@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-/// Fields are optional because a broadcast is not a unique library record.
+/// Display tags are independent of file identity and may change during playback.
 /// A combined `song` is deliberately preserved rather than guessed apart.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct TrackMetadata {

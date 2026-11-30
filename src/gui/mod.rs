@@ -80,7 +80,7 @@ fn draw_position_status(ui: &mut egui::Ui, position: &crate::position::PositionS
             ui.label(label);
         }
     }
-    ui.weak("Timing follows each deck. Automatic files require patched Mixxx; broadcast titles remain a separate display feed.");
+    ui.weak("Files, timing and track tags use the read-only controller feed. Icecast is an optional compatibility mode.");
 }
 
 fn source_time(milliseconds: i64) -> String {
@@ -455,8 +455,22 @@ impl App {
                 ui.label("Local Mixxx visuals · all video audio is disabled");
                 ui.separator();
                 ui.label(format!("Mixxx: {:?}", snapshot.status));
+                if self.options.uses_icecast() {
+                    ui.weak("Track info: Icecast compatibility mode");
+                } else if self.options.sync_midi {
+                    ui.weak(format!("Track info: controller MIDI · deck {}",
+                        snapshot.metadata_deck.map_or_else(|| "—".into(), |deck| deck.to_string())));
+                } else {
+                    ui.weak("Track feed off: launch with --auto-video or --sync-midi.");
+                }
                 if let Some(metadata) = &snapshot.metadata {
                     ui.label(track_line(metadata));
+                } else if !self.options.uses_icecast() && snapshot.position.decks.iter().flatten()
+                    .any(|deck| deck.loaded && deck.fresh_at(Instant::now()) && deck.metadata.is_none())
+                {
+                    ui.colored_label(Color32::YELLOW, "MIDI tags require the updated patched Mixxx and controller mapping.");
+                } else if !self.options.uses_icecast() && snapshot.status == crate::receiver::InputStatus::Connected {
+                    ui.weak("No unambiguous audible playing deck; showing club branding.");
                 } else {
                     ui.weak("Waiting for track metadata");
                 }

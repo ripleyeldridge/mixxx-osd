@@ -237,6 +237,7 @@ mod tests {
             rate_x10000: 10_000,
             contribution: weight,
             identity: None,
+            metadata: None,
             sequence: 1,
             stale: false,
             received_at: now,

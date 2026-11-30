@@ -6,7 +6,14 @@ use crate::protocol::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
-use std::{collections::BTreeMap, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -27,13 +34,70 @@ pub struct ReceiverConfig {
 #[derive(Clone)]
 pub struct PositionPublisher {
     state: watch::Sender<ReceiverSnapshot>,
+    selector: Option<Arc<Mutex<crate::captions::CaptionSelector>>>,
 }
 
 impl PositionPublisher {
+    /// A MIDI-only application needs shared snapshots, not a TCP listener or
+    /// broadcasting credential. Keep this publisher alive while observing it.
+    pub fn standalone() -> (Self, watch::Receiver<ReceiverSnapshot>) {
+        let (state, updates) = watch::channel(ReceiverSnapshot::default());
+        (
+            Self {
+                state,
+                selector: Some(Arc::new(Mutex::new(Default::default()))),
+            },
+            updates,
+        )
+    }
+
     pub(crate) fn publish(&self, position: PositionSnapshot) {
+        let caption = self.selector.as_ref().and_then(|selector| {
+            selector
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .select(&position, Instant::now())
+                .map(|deck| {
+                    (
+                        deck.deck,
+                        deck.metadata
+                            .clone()
+                            .filter(|metadata| !metadata.is_empty()),
+                    )
+                })
+        });
+        let (deck, metadata) =
+            caption.map_or((None, None), |(deck, metadata)| (Some(deck), metadata));
+        let status = match position.status {
+            crate::position::PositionStatus::Receiving => InputStatus::Connected,
+            crate::position::PositionStatus::Stale => InputStatus::Disconnected,
+            _ => InputStatus::Waiting,
+        };
+        let session = position
+            .decks
+            .iter()
+            .flatten()
+            .next()
+            .map(|deck| u64::from(deck.session));
         self.state.send_if_modified(|state| {
-            if state.position == position {
+            let midi = self.selector.is_some();
+            if state.position == position
+                && (!midi
+                    || (state.status == status
+                        && state.metadata == metadata
+                        && state.metadata_deck == deck
+                        && state.origin == Some(MetadataOrigin::Midi)))
+            {
                 return false;
+            }
+            if midi {
+                state.status = status;
+                state.metadata = metadata;
+                state.metadata_deck = deck;
+                state.origin = Some(MetadataOrigin::Midi);
+                if let Some(session) = session {
+                    state.session = session;
+                }
             }
             state.position = position;
             true
@@ -92,16 +156,19 @@ pub enum InputStatus {
 pub enum MetadataOrigin {
     Admin,
     Vorbis,
+    Midi,
 }
 
 /// Latest-value state: slow consumers don't accumulate an event backlog.
-/// Metadata is retained on disconnect, but is not evidence of live playback.
+/// Icecast metadata is retained on disconnect; MIDI captions clear when no
+/// unambiguous fresh audible deck remains. Neither is measured audio power.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ReceiverSnapshot {
     pub status: InputStatus,
     pub session: u64,
     pub metadata: Option<TrackMetadata>,
     pub origin: Option<MetadataOrigin>,
+    pub metadata_deck: Option<u8>,
     pub position: PositionSnapshot,
 }
 
@@ -210,6 +277,7 @@ impl Receiver {
     pub fn position_publisher(&self) -> PositionPublisher {
         PositionPublisher {
             state: self.shared.state.clone(),
+            selector: None,
         }
     }
 

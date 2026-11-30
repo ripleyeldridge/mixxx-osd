@@ -19,6 +19,20 @@ MixxxOsdSync.utf8 = function (text) {
     return bytes;
 };
 
+MixxxOsdSync.metadataBytes = function (text) {
+    if (typeof text !== "string") { return []; }
+    // Bound work before encoding and never split a UTF-16 surrogate pair.
+    text = text.slice(0, 4096);
+    var last = text.charCodeAt(text.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) { text = text.slice(0, -1); }
+    text = text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim();
+    var bytes;
+    try { bytes = MixxxOsdSync.utf8(text); } catch (error) { return []; }
+    var end = Math.min(1024, bytes.length);
+    while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) { end--; }
+    return bytes.slice(0, end);
+};
+
 MixxxOsdSync.unsigned = function (bytes, value, count) {
     for (var i = 0; i < count; i++) {
         bytes.push(value % 128);
@@ -32,8 +46,12 @@ MixxxOsdSync.signed = function (bytes, value, count) {
 
 MixxxOsdSync.sendDeck = function (deck, enabled) {
     var group = "[Channel" + deck + "]";
-    var supportsIdentity = typeof engine.getTrackFileInfo === "function";
-    var info = supportsIdentity && enabled ? engine.getTrackFileInfo(group)
+    var supportsMetadata = typeof engine.getTrackMetadata === "function";
+    var supportsIdentity = supportsMetadata || typeof engine.getTrackFileInfo === "function";
+    var readInfo = function () {
+        return supportsMetadata ? engine.getTrackMetadata(group) : engine.getTrackFileInfo(group);
+    };
+    var info = supportsIdentity && enabled ? readInfo()
         : {path: "", trackId: "", generation: 0};
     var loaded = enabled && engine.getValue(group, "track_loaded") > 0;
     var duration = loaded ? Math.round(engine.getValue(group, "duration") * 1000) : 0;
@@ -65,7 +83,7 @@ MixxxOsdSync.sendDeck = function (deck, enabled) {
         }
     }
     if (supportsIdentity && enabled) {
-        var after = engine.getTrackFileInfo(group);
+        var after = readInfo();
         if (info.path !== after.path || info.trackId !== after.trackId
             || info.generation !== after.generation) {
             return; // Never associate one track's timing with another file.
@@ -84,7 +102,7 @@ MixxxOsdSync.sendDeck = function (deck, enabled) {
         try { pathBytes = MixxxOsdSync.utf8(path); } catch (error) { return; }
         if (pathBytes.length > 4096) { return; }
     }
-    var bytes = [0xf0, 0x7d, 0x4d, 0x58, 0x4f, 0x53, 0x44, supportsIdentity ? 3 : 2, deck,
+    var bytes = [0xf0, 0x7d, 0x4d, 0x58, 0x4f, 0x53, 0x44, supportsMetadata ? 4 : supportsIdentity ? 3 : 2, deck,
         (loaded ? 1 : 0) + (playing ? 2 : 0)];
     MixxxOsdSync.unsigned(bytes, MixxxOsdSync.session, 4);
     MixxxOsdSync.unsigned(bytes, MixxxOsdSync.sequence, 4);
@@ -99,6 +117,16 @@ MixxxOsdSync.sendDeck = function (deck, enabled) {
         MixxxOsdSync.unsigned(bytes, pathBytes.length, 2);
         for (var p = 0; p < pathBytes.length; p++) {
             bytes.push(pathBytes[p] & 127, pathBytes[p] >> 7);
+        }
+    }
+    if (supportsMetadata) {
+        var fields = ["artist", "title", "album", "year"];
+        for (var f = 0; f < fields.length; f++) {
+            var metadata = MixxxOsdSync.metadataBytes(loaded ? info[fields[f]] : "");
+            MixxxOsdSync.unsigned(bytes, metadata.length, 2);
+            for (var b = 0; b < metadata.length; b++) {
+                bytes.push(metadata[b] & 127, metadata[b] >> 7);
+            }
         }
     }
     var checksum = 0;

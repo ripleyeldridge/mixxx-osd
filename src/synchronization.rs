@@ -490,6 +490,7 @@ mod tests {
         source.decks[1] = Some(DeckPosition {
             contribution: Some(0),
             identity: None,
+            metadata: None,
             ..deck(now, 2, 0)
         });
         assert_eq!(selector.select(&source, now), Ok(1));
@@ -530,6 +531,7 @@ mod tests {
             rate_x10000: 10_000,
             contribution: Some(10_000),
             identity: None,
+            metadata: None,
             session: 1,
             sequence: 1,
             stale: false,
@@ -766,6 +768,7 @@ mod tests {
         source.decks[1] = Some(DeckPosition {
             contribution: Some(0),
             identity: None,
+            metadata: None,
             ..deck(now, 2, 0)
         });
         assert_eq!(selector.select(&source, now), Ok(1));
@@ -784,12 +787,14 @@ mod tests {
         let mut source = positions(DeckPosition {
             contribution: None,
             identity: None,
+            metadata: None,
             ..deck(now, 1, 0)
         });
         assert_eq!(selector.select(&source, now), Ok(1));
         source.decks[1] = Some(DeckPosition {
             contribution: None,
             identity: None,
+            metadata: None,
             ..deck(now, 2, 0)
         });
         assert_eq!(

@@ -1,10 +1,11 @@
-//! Version 1/2 timing and version 3 file-identity SysEx telemetry.
+//! v1/v2 timing, v3 file identity and v4 independent display metadata telemetry.
 //! Integers are little-endian base 128; signed fields use zig-zag encoding.
 pub const COUNTER_MASK: u32 = (1 << 28) - 1;
 pub const MESSAGE_LEN: usize = 34;
 const V2_MESSAGE_LEN: usize = 36;
 pub const MAX_PATH_BYTES: usize = 4096;
-const MAX_MESSAGE_LEN: usize = 43 + 20 + MAX_PATH_BYTES * 2;
+pub const MAX_METADATA_BYTES: usize = 1024;
+const MAX_MESSAGE_LEN: usize = 43 + 20 + MAX_PATH_BYTES * 2 + 8 + MAX_METADATA_BYTES * 8;
 const HEADER: &[u8] = &[0xf0, 0x7d, b'M', b'X', b'O', b'S', b'D', 1];
 const MAX_DURATION_MS: u64 = 86_400_000;
 
@@ -28,10 +29,28 @@ pub struct Report {
     /// Version 2 fader/crossfader estimate, not measured audio power.
     pub contribution: Option<u16>,
     pub identity: Option<TrackIdentity>,
+    pub metadata: Option<crate::metadata::TrackMetadata>,
 }
 
 impl Report {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(metadata) = &self.metadata {
+            if self.identity.is_none()
+                || (!self.loaded && !metadata.is_empty())
+                || metadata.song.is_some()
+                || [
+                    &metadata.artist,
+                    &metadata.title,
+                    &metadata.album,
+                    &metadata.year,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|text| text.len() > MAX_METADATA_BYTES || text.chars().any(char::is_control))
+            {
+                return Err("invalid deck display metadata");
+            }
+        }
         if let Some(identity) = &self.identity {
             if identity.generation > COUNTER_MASK
                 || identity.path.len() > MAX_PATH_BYTES
@@ -73,11 +92,39 @@ fn signed(bytes: &[u8]) -> i64 {
     (value >> 1) as i64 ^ -((value & 1) as i64)
 }
 
+fn packed_string(
+    bytes: &[u8],
+    cursor: &mut usize,
+    end: usize,
+    maximum: usize,
+) -> Result<String, &'static str> {
+    if *cursor + 2 > end {
+        return Err("truncated string length");
+    }
+    let length = unsigned(&bytes[*cursor..*cursor + 2]) as usize;
+    *cursor += 2;
+    if length > maximum || *cursor + length * 2 > end {
+        return Err("invalid string length");
+    }
+    let decoded = bytes[*cursor..*cursor + length * 2]
+        .chunks_exact(2)
+        .map(|pair| {
+            if pair[1] > 1 {
+                return Err("invalid UTF-8 byte packing");
+            }
+            Ok(pair[0] | (pair[1] << 7))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    *cursor += length * 2;
+    String::from_utf8(decoded).map_err(|_| "invalid UTF-8 string")
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Report, &'static str> {
     let length = match bytes.get(7) {
         Some(1) => MESSAGE_LEN,
         Some(2) => V2_MESSAGE_LEN,
         Some(3) if (43..=MAX_MESSAGE_LEN).contains(&bytes.len()) => bytes.len(),
+        Some(4) if (51..=MAX_MESSAGE_LEN).contains(&bytes.len()) => bytes.len(),
         _ => return Err("unsupported timing protocol version"),
     };
     if bytes.len() != length
@@ -93,31 +140,31 @@ pub fn decode(bytes: &[u8]) -> Result<Report, &'static str> {
     {
         return Err("invalid timing SysEx frame");
     }
-    let identity = if bytes[7] == 3 {
+    let mut metadata = None;
+    let identity = if bytes[7] >= 3 {
         let generation = unsigned(&bytes[34..38]) as u32;
         let id_len = usize::from(bytes[38]);
-        let path_start = 41 + id_len;
-        if id_len > 20 || path_start + 2 > length {
+        let mut cursor = 39 + id_len;
+        if id_len > 20 || cursor + 2 > length - 2 {
             return Err("invalid identity length");
         }
-        let path_len = unsigned(&bytes[path_start - 2..path_start]) as usize;
-        if path_len > MAX_PATH_BYTES || path_start + 2 * path_len + 2 != length {
-            return Err("invalid path length");
+        let path = packed_string(bytes, &mut cursor, length - 2, MAX_PATH_BYTES)?;
+        if bytes[7] == 4 {
+            let mut tags = crate::metadata::TrackMetadata::default();
+            for field in ["artist", "title", "album", "year"] {
+                let text = packed_string(bytes, &mut cursor, length - 2, MAX_METADATA_BYTES)?;
+                tags.set(field, &text)?;
+            }
+            metadata = Some(tags);
         }
-        let path = bytes[path_start..length - 2]
-            .chunks_exact(2)
-            .map(|pair| {
-                if pair[1] > 1 {
-                    return Err("invalid UTF-8 byte packing");
-                }
-                Ok(pair[0] | (pair[1] << 7))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        if cursor != length - 2 {
+            return Err("unexpected packet suffix");
+        }
         Some(TrackIdentity {
             generation,
             track_id: String::from_utf8(bytes[39..39 + id_len].to_vec())
                 .map_err(|_| "invalid track ID")?,
-            path: String::from_utf8(path).map_err(|_| "invalid UTF-8 path")?,
+            path,
         })
     } else {
         None
@@ -133,6 +180,7 @@ pub fn decode(bytes: &[u8]) -> Result<Report, &'static str> {
         rate_x10000: signed(&bytes[28..32]) as i32,
         contribution: (bytes[7] >= 2).then(|| unsigned(&bytes[32..34]) as u16),
         identity,
+        metadata,
     };
     report.validate()?;
     Ok(report)
@@ -147,6 +195,9 @@ pub fn encode(report: Report) -> Result<Vec<u8>, &'static str> {
     }
     if report.identity.is_some() {
         bytes[7] = 3;
+    }
+    if report.metadata.is_some() {
+        bytes[7] = 4;
     }
     bytes.push(report.deck);
     bytes.push(u8::from(report.loaded) | (u8::from(report.playing) << 1));
@@ -174,6 +225,20 @@ pub fn encode(report: Report) -> Result<Vec<u8>, &'static str> {
         push(&mut bytes, identity.path.len() as u64, 2);
         for byte in identity.path.bytes() {
             bytes.extend([byte & 127, byte >> 7]);
+        }
+    }
+    if let Some(metadata) = report.metadata {
+        for field in [
+            &metadata.artist,
+            &metadata.title,
+            &metadata.album,
+            &metadata.year,
+        ] {
+            let text = field.as_deref().unwrap_or("");
+            push(&mut bytes, text.len() as u64, 2);
+            for byte in text.bytes() {
+                bytes.extend([byte & 127, byte >> 7]);
+            }
         }
     }
     let checksum = bytes[1..]
@@ -236,6 +301,7 @@ mod tests {
             rate_x10000: 10_000,
             contribution: None,
             identity: None,
+            metadata: None,
         }
     }
 
@@ -380,5 +446,66 @@ mod tests {
         for length in 0..golden.len() {
             assert!(decode(&golden[..length]).is_err());
         }
+    }
+    fn with_metadata() -> Report {
+        Report {
+            metadata: Some(crate::metadata::TrackMetadata {
+                artist: Some("Björk 日本語".into()),
+                title: Some("Canción 'live' 🎵".into()),
+                album: Some("Álbum / 世界".into()),
+                year: Some("2026-11-30".into()),
+                song: None,
+            }),
+            ..identified()
+        }
+    }
+
+    #[test]
+    fn v4_metadata_matches_javascript_and_does_not_change_identity() {
+        let report = with_metadata();
+        let golden: Vec<u8> =
+            serde_json::from_str(include_str!("../../tests/fixtures/position-v4.json")).unwrap();
+        assert_eq!(encode(report.clone()).unwrap(), golden);
+        assert_eq!(decode(&golden).unwrap(), report);
+        let mut edited = report.clone();
+        edited.metadata.as_mut().unwrap().title = Some("Edited live".into());
+        let decoded = decode(&encode(edited.clone()).unwrap()).unwrap();
+        assert_eq!(decoded.identity, report.identity);
+        assert_eq!(decoded.metadata, edited.metadata);
+        let mut assembler = Assembler::default();
+        let mut messages = Vec::new();
+        for fragment in golden.chunks(7) {
+            assembler.push(fragment, |report| messages.push(report));
+        }
+        assert_eq!(messages, vec![report]);
+    }
+
+    #[test]
+    fn v4_rejects_oversized_control_or_truncated_metadata() {
+        let mut report = with_metadata();
+        report.metadata.as_mut().unwrap().title = Some("x".repeat(MAX_METADATA_BYTES + 1));
+        assert!(encode(report).is_err());
+        let mut report = with_metadata();
+        report.metadata.as_mut().unwrap().title = Some("bad\ncaption".into());
+        assert!(encode(report).is_err());
+        let golden = encode(with_metadata()).unwrap();
+        for length in 0..golden.len() {
+            assert!(decode(&golden[..length]).is_err());
+        }
+        let mut maximum = with_metadata();
+        maximum.identity.as_mut().unwrap().path = format!("/{}", "x".repeat(MAX_PATH_BYTES - 1));
+        maximum.identity.as_mut().unwrap().track_id = "9".repeat(20);
+        let tags = maximum.metadata.as_mut().unwrap();
+        for field in [
+            &mut tags.artist,
+            &mut tags.title,
+            &mut tags.album,
+            &mut tags.year,
+        ] {
+            *field = Some("🎵".repeat(MAX_METADATA_BYTES / 4));
+        }
+        let encoded = encode(maximum.clone()).unwrap();
+        assert_eq!(encoded.len(), MAX_MESSAGE_LEN);
+        assert_eq!(decode(&encoded).unwrap(), maximum);
     }
 }

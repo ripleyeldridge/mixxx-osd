@@ -27,7 +27,7 @@ def read_ppm(path):
 
 def main():
     subprocess.run(["cargo", "build", "--locked", "--manifest-path", str(ROOT / "Cargo.toml")], check=True)
-    captures = ROOT / "target/gui-smoke/appearance"
+    captures = ROOT / "target/gui-smoke/appearance" / ("run-" + secrets.token_hex(4))
     captures.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mixxx-osd-appearance-") as temporary:
         directory = Path(temporary)
@@ -71,7 +71,7 @@ def main():
                     XDG_CONFIG_HOME=str(configuration), MIXXX_OSD_PORT="0",
                     MIXXX_OSD_TEST_FRAME_PROBE="1", MIXXX_OSD_TEST_CAPTURE_DIR=str(capture_dir))
                 app = subprocess.Popen([
-                    str(ROOT / "target/debug/mixxx-osd"), "--gui", "--windowed", "--video", str(clip),
+                    str(ROOT / "target/debug/mixxx-osd"), "--gui", "--icecast", "--windowed", "--video", str(clip),
                 ], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                 logs = []
                 reader = threading.Thread(target=lambda: logs.extend(app.stderr), daemon=True)

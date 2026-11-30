@@ -280,7 +280,15 @@ impl FrameProbe {
             .chunks_exact(4)
             .filter(|pixel| pixel[..3].iter().all(|value| *value > 220))
             .count();
-        eprintln!("Overlay probe: title={title:?} white_pixels={white}");
+        let artist = snapshot
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.artist.as_deref())
+            .unwrap_or("");
+        eprintln!(
+            "Overlay probe: title={title:?} artist={artist:?} white_pixels={white} metadata_deck={:?}",
+            snapshot.metadata_deck
+        );
         if self.last_title.as_deref() != Some(title) {
             self.last_title = Some(title.to_owned());
             if let Some(directory) = std::env::var_os("MIXXX_OSD_TEST_CAPTURE_DIR") {

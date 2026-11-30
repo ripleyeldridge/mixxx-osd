@@ -3,7 +3,7 @@ name = "mixxx-osd"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Local Icecast metadata receiver for Mixxx projector visuals"
+description = "Synchronized Mixxx projector video and track metadata overlays"
 
 [dependencies]
 ab_glyph = "0.2.32"

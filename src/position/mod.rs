@@ -1,4 +1,4 @@
-//! Read-only source-position telemetry, separate from Icecast track identification.
+//! Read-only per-deck file, timing and display metadata telemetry.
 mod midi;
 pub mod protocol;
 
@@ -41,6 +41,7 @@ pub struct DeckPosition {
     pub rate_x10000: i32,
     pub contribution: Option<u16>,
     pub identity: Option<protocol::TrackIdentity>,
+    pub metadata: Option<crate::metadata::TrackMetadata>,
     pub session: u32,
     pub sequence: u32,
     pub stale: bool,
@@ -53,7 +54,7 @@ pub struct PositionSnapshot {
     pub status: PositionStatus,
     pub error: Option<String>,
     pub source: Option<&'static str>,
-    /// Deck order is fixed. Timing is not automatically associated with Icecast's title.
+    /// Deck order is fixed. Tags and file identity remain separate fields.
     pub decks: [Option<DeckPosition>; 4],
 }
 
@@ -124,6 +125,7 @@ impl Tracker {
             rate_x10000: report.rate_x10000,
             contribution: report.contribution,
             identity: report.identity,
+            metadata: report.metadata,
             session: report.session,
             sequence: report.sequence,
             stale: false,
@@ -163,6 +165,7 @@ mod tests {
             rate_x10000: 10_000,
             contribution: None,
             identity: None,
+            metadata: None,
         }
     }
 
@@ -220,5 +223,51 @@ mod tests {
         ));
         assert!(!tracker.apply(report(2, 100), now + STALE_AFTER));
         assert_eq!(tracker.snapshot.status, PositionStatus::Receiving);
+    }
+
+    #[test]
+    fn metadata_follows_accepted_sequence_and_session_without_retaining_old_tags() {
+        let now = Instant::now();
+        let packet: Vec<u8> =
+            serde_json::from_str(include_str!("../../tests/fixtures/position-v4.json")).unwrap();
+        let first = protocol::decode(&packet).unwrap();
+        let mut tracker = Tracker::new();
+        assert!(tracker.apply(first.clone(), now));
+        let mut next = first.clone();
+        next.session += 1;
+        next.metadata.as_mut().unwrap().title = Some("New session".into());
+        assert!(tracker.apply(next.clone(), now));
+        let mut retired = first;
+        retired.sequence += 10;
+        assert!(!tracker.apply(retired, now));
+        let mut outdated = next.clone();
+        outdated.sequence -= 1;
+        outdated.metadata.as_mut().unwrap().title = Some("Obsolete".into());
+        assert!(!tracker.apply(outdated, now));
+        assert_eq!(
+            tracker.snapshot.decks[0]
+                .as_ref()
+                .unwrap()
+                .metadata
+                .as_ref()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("New session")
+        );
+        next.sequence += 1;
+        next.metadata.as_mut().unwrap().title = Some("Edited live".into());
+        assert!(tracker.apply(next, now));
+        assert_eq!(
+            tracker.snapshot.decks[0]
+                .as_ref()
+                .unwrap()
+                .metadata
+                .as_ref()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Edited live")
+        );
     }
 }

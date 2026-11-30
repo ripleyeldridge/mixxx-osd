@@ -8,6 +8,7 @@ pub struct Options {
     pub screen: Option<String>,
     pub windowed: bool,
     pub sync_midi: bool,
+    pub icecast: bool,
     pub follow_deck: Option<u8>,
     pub follow_auto: bool,
     pub video_offset_ms: Option<i64>,
@@ -15,6 +16,12 @@ pub struct Options {
 }
 
 impl Options {
+    /// Preserve the original no-argument headless receiver. GUI/MIDI operation
+    /// enables the compatibility listener only when explicitly requested.
+    pub fn uses_icecast(&self) -> bool {
+        self.icecast || (!self.gui && !self.sync_midi)
+    }
+
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
         let mut options = Self::default();
         let mut args = args.into_iter();
@@ -23,6 +30,7 @@ impl Options {
                 Some("--help" | "-h") => options.help = true,
                 Some("--gui") => options.gui = true,
                 Some("--sync-midi") => options.sync_midi = true,
+                Some("--icecast") => options.icecast = true,
                 Some("--deck-mix" | "--auto-video") => options.deck_mix = true,
                 Some("--deck-video") => {
                     return Err("--deck-video was replaced by --auto-video; use patched Mixxx and the updated mapping to detect each deck's file automatically".into());
@@ -126,6 +134,14 @@ mod tests {
     #[test]
     fn receiver_remains_the_default() {
         assert_eq!(parse(&[]).unwrap(), Options::default());
+        assert!(parse(&[]).unwrap().uses_icecast());
+        assert!(!parse(&["--gui", "--auto-video"]).unwrap().uses_icecast());
+        assert!(!parse(&["--sync-midi"]).unwrap().uses_icecast());
+        assert!(
+            parse(&["--gui", "--auto-video", "--icecast"])
+                .unwrap()
+                .uses_icecast()
+        );
     }
 
     #[test]

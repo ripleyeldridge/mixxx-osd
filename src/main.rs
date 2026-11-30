@@ -1,5 +1,5 @@
 use mixxx_osd::options::Options;
-use mixxx_osd::receiver::{Receiver, ReceiverConfig};
+use mixxx_osd::receiver::{PositionPublisher, Receiver, ReceiverConfig};
 use std::{
     env,
     error::Error,
@@ -16,39 +16,53 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "mixxx-osd — Mixxx metadata and embedded video output\n\
              \nRun without arguments; metadata/state snapshots are JSON on stdout.\n\
              --gui: open the graphical control window\n\
+             --icecast: opt into the legacy broadcast receiver/captions\n\
              --video PATH: local looping background video (requires --gui)\n\
              --screen NAME: explicitly start fullscreen on this exact monitor name\n\
              --windowed: start a windowed test output instead (requires --gui)\n\
-             --sync-midi: enable the read-only Mixxx file-identity and position bridge\n\
+             --sync-midi: enable read-only MIDI files, timing and track metadata\n\
              --follow-deck N: follow deck 1..4 (requires --gui; enables MIDI)\n\
              --follow-auto: follow estimated active deck (requires --gui; enables MIDI)\n\
              --video-offset-ms N: positive advances video; range +/-600000 (requires --gui)\n\
              --auto-video: detect and mix videos from patched Mixxx (requires --gui; enables MIDI)\n\
              --deck-mix: alias for --auto-video\n\
-             MIXXX_OSD_PORT: listen port (default 18765, loopback only)\n\
+             MIXXX_OSD_PORT: Icecast compatibility port (default 18765, loopback only)\n\
              MIXXX_OSD_PASSWORD: optional source credential from the environment\n\
              Legacy MIXXOSD_PORT and MIXXOSD_PASSWORD are also accepted.\n\
-             Otherwise a private credential file is created in $XDG_CONFIG_HOME/mixxx-osd\n\
+             Icecast mode creates a private credential in $XDG_CONFIG_HOME/mixxx-osd\n\
              (or ~/.config/mixxx-osd). Credentials are never printed.\n\
              Press Ctrl-C to stop."
         );
         return Ok(());
     }
-    let password = load_password()?;
-    let mut config = ReceiverConfig::new(&password)?;
-    if let Some(port) = env::var_os("MIXXX_OSD_PORT").or_else(|| env::var_os("MIXXOSD_PORT")) {
-        let port: u16 = port
-            .to_str()
-            .ok_or("MIXXX_OSD_PORT must be a valid port")?
-            .parse()
-            .map_err(|_| "MIXXX_OSD_PORT must be a valid port")?;
-        config.address.set_port(port);
-    }
-    let mount = config.mount.clone();
-    let receiver = Receiver::bind(config).await?;
+    let (receiver, publisher, mut updates) = if options.uses_icecast() {
+        let password = load_password()?;
+        let mut config = ReceiverConfig::new(&password)?;
+        if let Some(port) = env::var_os("MIXXX_OSD_PORT").or_else(|| env::var_os("MIXXOSD_PORT")) {
+            config.address.set_port(
+                port.to_str()
+                    .ok_or("MIXXX_OSD_PORT must be a valid port")?
+                    .parse()
+                    .map_err(|_| "MIXXX_OSD_PORT must be a valid port")?,
+            );
+        }
+        let mount = config.mount.clone();
+        let receiver = Receiver::bind(config).await?;
+        eprintln!(
+            "Listening on {} — Mixxx: Icecast 2, mount {mount}, login source",
+            receiver.local_addr()?
+        );
+        let publisher = receiver.position_publisher();
+        let updates = receiver.subscribe();
+        (Some(receiver), publisher, updates)
+    } else {
+        let (publisher, updates) = PositionPublisher::standalone();
+        eprintln!("Icecast disabled; track metadata, file identity and timing use the MIDI feed.");
+        (None, publisher, updates)
+    };
     // Keep the optional virtual port alive throughout GUI or headless operation.
     let _position_input = if options.sync_midi {
-        match mixxx_osd::position::MidiPositionInput::start(receiver.position_publisher()) {
+        match mixxx_osd::position::MidiPositionInput::start(publisher.clone()) {
             Ok(input) => {
                 eprintln!(
                     "Position bridge: mixxx-osd Sync at ALSA {}:{}. Enable the bundled Mixxx mapping.",
@@ -59,7 +73,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             Err(error) => {
                 eprintln!(
-                    "Position bridge unavailable: {error}. Track metadata/video remain available."
+                    "Position bridge unavailable: {error}. Advert playback remains available."
                 );
                 None
             }
@@ -67,29 +81,38 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    eprintln!(
-        "Listening on {} — Mixxx: Icecast 2, mount {mount}, login source",
-        receiver.local_addr()?
-    );
     if options.gui {
-        let updates = receiver.subscribe();
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(receiver.run(async {
-            let _ = stopped.await;
-        }));
+        let server = tokio::spawn(async move {
+            if let Some(receiver) = receiver {
+                receiver
+                    .run(async {
+                        let _ = stopped.await;
+                    })
+                    .await
+            } else {
+                let _ = stopped.await;
+                Ok(())
+            }
+        });
         let result = mixxx_osd::gui::run(options, updates);
         let _ = shutdown.send(());
         server.await??;
         result.map_err(io::Error::other)?;
         return Ok(());
     }
-    eprintln!("Waiting for Mixxx. Audio is discarded; metadata changes are JSON on stdout.");
-    let mut updates = receiver.subscribe();
-    let server = receiver.run(async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("Could not install Ctrl-C handler: {error}");
+    eprintln!("Waiting for Mixxx; state and metadata changes are JSON on stdout.");
+    let server = async move {
+        if let Some(receiver) = receiver {
+            receiver
+                .run(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+        } else {
+            tokio::signal::ctrl_c().await
         }
-    });
+    };
     tokio::pin!(server);
     write_snapshot(&updates.borrow_and_update())?;
     loop {

@@ -32,13 +32,21 @@ impl MidiPositionInput {
             .spawn(move || {
                 let setup = (|| -> Result<(Seq, i32), String> {
                     let seq = Seq::open(None, None, true).map_err(|error| error.to_string())?;
-                    seq.set_client_name(c"mixxx-osd Sync")
+                    let name = c"mixxx-osd Sync".to_owned();
+                    #[cfg(debug_assertions)]
+                    let name = std::env::var("MIXXX_OSD_TEST_MIDI_NAME")
+                        .ok()
+                        .map(std::ffi::CString::new)
+                        .transpose()
+                        .map_err(|_| "Invalid test MIDI name")?
+                        .unwrap_or(name);
+                    seq.set_client_name(&name)
                         .map_err(|error| error.to_string())?;
-                    seq.set_client_pool_input(2048)
+                    seq.set_client_pool_input(4096)
                         .map_err(|error| error.to_string())?;
                     let port = seq
                         .create_simple_port(
-                            c"mixxx-osd Sync",
+                            &name,
                             PortCap::READ
                                 | PortCap::WRITE
                                 | PortCap::SUBS_READ
@@ -193,6 +201,7 @@ mod tests {
             rate_x10000: 10_000,
             contribution: None,
             identity: None,
+            metadata: None,
         })
         .unwrap();
         let mut event = alsa::seq::Event::new_ext(EventType::Sysex, &bytes[..]);

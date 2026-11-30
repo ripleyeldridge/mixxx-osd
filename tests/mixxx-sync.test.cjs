@@ -4,7 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-function bridge(identity = null, afterRead = null) {
+function bridge(identity = null, afterRead = null, tags = null) {
     const messages = [];
     const controls = {
         track_loaded: 1, duration: 120, playposition: 0.5, play: 1,
@@ -54,6 +54,12 @@ function bridge(identity = null, afterRead = null) {
                 : {path: "", trackId: "", generation: 0};
         };
     }
+        if (tags) {
+            context.engine.getTrackMetadata = (group) => ({
+                ...context.engine.getTrackFileInfo(group),
+                ...(group === "[Channel1]" ? tags : {artist: "", title: "", album: "", year: ""}),
+            });
+        }
     vm.createContext(context);
     vm.runInContext(fs.readFileSync(path.join(__dirname, "../mixxx/mixxx-osd-sync.js"), "utf8"), context);
     context.MixxxOsdSync.init();
@@ -71,6 +77,51 @@ test("encodes the same golden report as Rust and clears disabled decks", () => {
     assert.deepEqual(mapping.messages[0], golden);
     assert.equal(mapping.messages.length, 4);
     for (const message of mapping.messages.slice(1)) assert.equal(message[9], 0);
+});
+
+function metadataStrings(message) {
+    let cursor = 39 + message[38];
+    const values = [];
+    for (let field = 0; field < 5; field++) {
+        const length = message[cursor] + message[cursor + 1] * 128;
+        cursor += 2;
+        const bytes = [];
+        for (let i = 0; i < length; i++) {
+            bytes.push(message[cursor] | (message[cursor + 1] << 7));
+            cursor += 2;
+        }
+        values.push(Buffer.from(bytes).toString("utf8"));
+    }
+    assert.equal(cursor, message.length - 2);
+    return values;
+}
+
+test("v4 carries Unicode track tags independently of stable video identity", () => {
+    const identity = {path: "/Music Videos/日本語 🎵.mp4", trackId: "1234", generation: 7};
+    const tags = {artist: "Björk 日本語", title: "Canción 'live' 🎵", album: "Álbum / 世界", year: "2026-11-30"};
+    const mapping = bridge(identity, null, tags);
+    const golden = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures/position-v4.json"), "utf8"));
+    assert.deepEqual(mapping.messages[0], golden);
+    assert.deepEqual(metadataStrings(golden), [identity.path, tags.artist, tags.title, tags.album, tags.year]);
+    tags.title = "Edited while playing";
+    mapping.tick();
+    assert.deepEqual(mapping.messages[4].slice(34, 39 + identity.trackId.length), golden.slice(34, 39 + identity.trackId.length));
+    assert.equal(metadataStrings(mapping.messages[4])[2], tags.title);
+    mapping.controls.track_loaded = 0;
+    mapping.tick();
+    assert.deepEqual(metadataStrings(mapping.messages[8]), ["", "", "", "", ""]);
+});
+
+test("v4 bounds UTF-8 tags and removes controls without disrupting timing", () => {
+    const tags = {artist: " Artist\nName\u0000 ", title: "🎵".repeat(400), album: "\ud800", year: "2026"};
+    const mapping = bridge({path: "/video.mp4", trackId: "1", generation: 1}, null, tags);
+    const values = metadataStrings(mapping.messages[0]);
+    assert.equal(mapping.messages[0][7], 4);
+    assert.equal(values[1], "Artist Name");
+    assert.equal(Buffer.byteLength(values[2], "utf8"), 1024);
+    assert.ok(!values[2].includes("\ufffd"));
+    assert.equal(values[3], "");
+    assert.equal(mapping.messages[0][9], 3);
 });
 
 test("v3 identity matches Rust golden packet with Unicode/spaces and stable title edits", () => {

@@ -666,6 +666,7 @@ mod tests {
                     rate_x10000: rate,
                     contribution: Some(10_000),
                     identity: None,
+                    metadata: None,
                     stale: false,
                     received_at: now,
                 });
