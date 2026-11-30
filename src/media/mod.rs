@@ -437,6 +437,71 @@ mod tests {
 
     #[test]
     #[ignore = "requires installed libmpv.so.2 and ffmpeg; opens no audio or graphical output"]
+    fn native_audio_only_mp4_reports_clear_error_in_advert_and_follow_modes() {
+        use std::time::{Duration, Instant};
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let directory = Fixture(std::env::temp_dir().join(format!(
+            "mixxx-osd-audio-only-{:016x}",
+            u64::from_le_bytes(random)
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let path = directory.0.join("audio-only.mp4");
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-n",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=44100",
+                    "-t",
+                    "1",
+                    "-vn",
+                    "-c:a",
+                    "aac",
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let player = Player::with_renderer(Core::with_output("null").unwrap(), None).unwrap();
+        for follow in [false, true] {
+            player.load_for_follow(&path, follow).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let media = player.telemetry();
+                if media.generation == player.generation() {
+                    if let Some(error) = &media.error {
+                        assert!(error.starts_with("No playable video was found."));
+                        assert!(error.contains("audio-only"));
+                        assert!(error.contains("Audio playback is intentionally disabled."));
+                        assert!(!media.loaded);
+                        assert_eq!(player.state(), PlaybackState::Failed(error.clone()));
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "audio-only load timeout: {media:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed libmpv.so.2 and ffmpeg; opens no audio or graphical output"]
     fn native_mpv_follow_transport_seeks_pauses_changes_speed_and_recovers_from_eof() {
         use std::time::{Duration, Instant};
         struct Directory(PathBuf);
@@ -600,6 +665,7 @@ mod tests {
                     duration_ms: 6000,
                     rate_x10000: rate,
                     contribution: Some(10_000),
+                    identity: None,
                     stale: false,
                     received_at: now,
                 });

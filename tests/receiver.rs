@@ -237,6 +237,46 @@ async fn empty_updates_and_duplicates_do_not_blank_track_or_notify() {
 }
 
 #[tokio::test]
+async fn accepts_libshout_repeated_charset_but_rejects_ambiguous_queries() {
+    let mut server = Server::start().await;
+    let _source = server.source("SOURCE", "").await;
+    let native = "/admin/metadata?mode=updinfo&charset=UTF-8&mount=%2Fmixxx-osd&charset=UTF-8&artist=Test+Artist&title=Native+Mixxx";
+    assert!(
+        server
+            .request(native, true)
+            .await
+            .starts_with("HTTP/1.0 200")
+    );
+    let state = server.wait_for(|state| state.metadata.is_some()).await;
+    assert_eq!(
+        state.metadata.unwrap().title.as_deref(),
+        Some("Native Mixxx")
+    );
+    for suffix in [
+        "&charset=ISO-8859-1",
+        "&mount=/mixxx-osd",
+        "&mode=updinfo",
+        "&title=Native+Mixxx",
+        "&artist=Test+Artist",
+    ] {
+        assert!(
+            server
+                .request(&format!("{native}{suffix}"), true)
+                .await
+                .starts_with("HTTP/1.0 400")
+        );
+    }
+    let too_many = format!("{native}{}", "&charset=UTF-8".repeat(16));
+    assert!(
+        server
+            .request(&too_many, true)
+            .await
+            .starts_with("HTTP/1.0 400")
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn source_disconnect_and_reconnect_reset_session_metadata() {
     let mut server = Server::start().await;
     let source = server.source("SOURCE", "").await;

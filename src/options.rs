@@ -12,7 +12,6 @@ pub struct Options {
     pub follow_auto: bool,
     pub video_offset_ms: Option<i64>,
     pub deck_mix: bool,
-    pub deck_videos: [Option<PathBuf>; 4],
 }
 
 impl Options {
@@ -24,17 +23,9 @@ impl Options {
                 Some("--help" | "-h") => options.help = true,
                 Some("--gui") => options.gui = true,
                 Some("--sync-midi") => options.sync_midi = true,
-                Some("--deck-mix") => options.deck_mix = true,
+                Some("--deck-mix" | "--auto-video") => options.deck_mix = true,
                 Some("--deck-video") => {
-                    let deck = args
-                        .next()
-                        .and_then(|value| {
-                            value.to_str().and_then(|value| value.parse::<usize>().ok())
-                        })
-                        .filter(|deck| (1..=4).contains(deck))
-                        .ok_or("--deck-video needs a deck number 1..4 and a path")?;
-                    let path = args.next().ok_or("--deck-video needs a path")?;
-                    options.deck_videos[deck - 1] = Some(path.into());
+                    return Err("--deck-video was replaced by --auto-video; use patched Mixxx and the updated mapping to detect each deck's file automatically".into());
                 }
                 Some("--follow-auto") => options.follow_auto = true,
                 Some("--follow-deck") => {
@@ -78,8 +69,7 @@ impl Options {
                     || options.follow_deck.is_some()
                     || options.follow_auto
                     || options.video_offset_ms.is_some()
-                    || options.deck_mix
-                    || options.deck_videos.iter().any(Option::is_some))
+                    || options.deck_mix)
             {
                 return Err("video output and follow options require --gui".into());
             }
@@ -89,7 +79,6 @@ impl Options {
             if options.follow_deck.is_some() && options.follow_auto {
                 return Err("choose --follow-deck or --follow-auto, not both".into());
             }
-            options.deck_mix |= options.deck_videos.iter().any(Option::is_some);
             if options.deck_mix
                 && (options.follow_deck.is_some()
                     || options.follow_auto
@@ -167,10 +156,10 @@ mod tests {
         }
     }
     #[test]
-    fn deck_video_assignments_are_explicit_and_enable_mixing_and_midi() {
-        let options = parse(&["--gui", "--deck-video", "2", "/video.mp4"]).unwrap();
+    fn automatic_video_enables_mixing_and_midi_without_manual_assignments() {
+        let options = parse(&["--gui", "--auto-video"]).unwrap();
         assert!(options.deck_mix && options.sync_midi);
-        assert_eq!(options.deck_videos[1], Some("/video.mp4".into()));
+        assert!(parse(&["--gui", "--deck-video", "2", "/video.mp4"]).is_err());
         assert!(parse(&["--deck-mix"]).is_err());
         assert!(parse(&["--gui", "--deck-video", "0", "/video.mp4"]).is_err());
         assert!(parse(&["--gui", "--deck-video", "1"]).is_err());

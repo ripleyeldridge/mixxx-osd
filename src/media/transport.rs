@@ -176,7 +176,15 @@ pub(super) fn run(
                 // SAFETY: END_FILE uses this stable API-major-2 layout.
                 let end = unsafe { &*event.data.cast::<ffi::EndFile>() };
                 if end.error < 0 {
-                    let error = core.error(end.error);
+                    // MPV_ERROR_NOTHING_TO_PLAY is expected for audio-only
+                    // containers because this application never enables audio.
+                    // The native message mentions audio and obscures the issue.
+                    let error = if end.error == -16 {
+                        "No playable video was found. The file may be audio-only or its video could not be decoded. Audio playback is intentionally disabled."
+                            .to_owned()
+                    } else {
+                        core.error(end.error)
+                    };
                     telemetry.error = Some(error.clone());
                     telemetry.loaded = false;
                     state.send_replace(PlaybackState::Failed(error));

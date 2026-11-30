@@ -5,6 +5,20 @@ MixxxOsdSync.timer = 0;
 MixxxOsdSync.session = 0;
 MixxxOsdSync.sequence = 0;
 
+MixxxOsdSync.utf8 = function (text) {
+    var encoded = encodeURIComponent(text);
+    var bytes = [];
+    for (var i = 0; i < encoded.length; i++) {
+        if (encoded[i] === "%") {
+            bytes.push(parseInt(encoded.substr(i + 1, 2), 16));
+            i += 2;
+        } else {
+            bytes.push(encoded.charCodeAt(i));
+        }
+    }
+    return bytes;
+};
+
 MixxxOsdSync.unsigned = function (bytes, value, count) {
     for (var i = 0; i < count; i++) {
         bytes.push(value % 128);
@@ -18,6 +32,9 @@ MixxxOsdSync.signed = function (bytes, value, count) {
 
 MixxxOsdSync.sendDeck = function (deck, enabled) {
     var group = "[Channel" + deck + "]";
+    var supportsIdentity = typeof engine.getTrackFileInfo === "function";
+    var info = supportsIdentity && enabled ? engine.getTrackFileInfo(group)
+        : {path: "", trackId: "", generation: 0};
     var loaded = enabled && engine.getValue(group, "track_loaded") > 0;
     var duration = loaded ? Math.round(engine.getValue(group, "duration") * 1000) : 0;
     if (!Number.isFinite(duration) || duration <= 0 || duration > 86400000) {
@@ -47,7 +64,27 @@ MixxxOsdSync.sendDeck = function (deck, enabled) {
             contribution = Math.round(Math.max(0, Math.min(1, volume * crossGain)) * 10000);
         }
     }
-    var bytes = [0xf0, 0x7d, 0x4d, 0x58, 0x4f, 0x53, 0x44, 2, deck,
+    if (supportsIdentity && enabled) {
+        var after = engine.getTrackFileInfo(group);
+        if (info.path !== after.path || info.trackId !== after.trackId
+            || info.generation !== after.generation) {
+            return; // Never associate one track's timing with another file.
+        }
+    }
+    var path = supportsIdentity && loaded ? info.path : "";
+    var trackId = supportsIdentity && loaded ? info.trackId : "";
+    var pathBytes = [];
+    if (supportsIdentity) {
+        if (typeof path !== "string" || (loaded && path[0] !== "/")
+            || path.indexOf("\u0000") !== -1 || typeof trackId !== "string"
+            || !/^[0-9]{0,20}$/.test(trackId) || !Number.isInteger(info.generation)
+            || info.generation < 0 || info.generation > 268435455) {
+            return;
+        }
+        try { pathBytes = MixxxOsdSync.utf8(path); } catch (error) { return; }
+        if (pathBytes.length > 4096) { return; }
+    }
+    var bytes = [0xf0, 0x7d, 0x4d, 0x58, 0x4f, 0x53, 0x44, supportsIdentity ? 3 : 2, deck,
         (loaded ? 1 : 0) + (playing ? 2 : 0)];
     MixxxOsdSync.unsigned(bytes, MixxxOsdSync.session, 4);
     MixxxOsdSync.unsigned(bytes, MixxxOsdSync.sequence, 4);
@@ -55,6 +92,15 @@ MixxxOsdSync.sendDeck = function (deck, enabled) {
     MixxxOsdSync.unsigned(bytes, duration, 5);
     MixxxOsdSync.signed(bytes, rate, 4);
     MixxxOsdSync.unsigned(bytes, contribution, 2);
+    if (supportsIdentity) {
+        MixxxOsdSync.unsigned(bytes, info.generation, 4);
+        bytes.push(trackId.length);
+        for (var n = 0; n < trackId.length; n++) { bytes.push(trackId.charCodeAt(n)); }
+        MixxxOsdSync.unsigned(bytes, pathBytes.length, 2);
+        for (var p = 0; p < pathBytes.length; p++) {
+            bytes.push(pathBytes[p] & 127, pathBytes[p] >> 7);
+        }
+    }
     var checksum = 0;
     for (var i = 1; i < bytes.length; i++) {
         checksum = (checksum + bytes[i]) % 128;

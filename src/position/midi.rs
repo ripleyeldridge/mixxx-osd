@@ -34,7 +34,7 @@ impl MidiPositionInput {
                     let seq = Seq::open(None, None, true).map_err(|error| error.to_string())?;
                     seq.set_client_name(c"mixxx-osd Sync")
                         .map_err(|error| error.to_string())?;
-                    seq.set_client_pool_input(64)
+                    seq.set_client_pool_input(2048)
                         .map_err(|error| error.to_string())?;
                     let port = seq
                         .create_simple_port(
@@ -106,7 +106,7 @@ impl Drop for MidiPositionInput {
 
 fn read(seq: &Seq, publisher: &PositionPublisher, shutdown: &AtomicBool) {
     let mut input = seq.input();
-    if let Err(error) = input.set_input_buffer_size(4096) {
+    if let Err(error) = input.set_input_buffer_size(32768) {
         publisher.publish(PositionSnapshot::unavailable(error.to_string()));
         return;
     }
@@ -192,6 +192,7 @@ mod tests {
             duration_ms: 120_000,
             rate_x10000: 10_000,
             contribution: None,
+            identity: None,
         })
         .unwrap();
         let mut event = alsa::seq::Event::new_ext(EventType::Sysex, &bytes[..]);

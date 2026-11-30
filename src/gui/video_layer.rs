@@ -89,7 +89,12 @@ impl DeckLayer {
                 return;
             }
         }
-        self.error = player.telemetry().error;
+        let media = player.telemetry();
+        self.error = if media.generation == player.generation() {
+            media.error
+        } else {
+            None
+        };
         self.decision = decision;
     }
 
@@ -146,6 +151,7 @@ impl DeckLayer {
         self.has_frame
             && self.error.is_none()
             && self.decision.show_video
+            && !telemetry.eof
             && telemetry.loaded
             && telemetry.generation == player.generation()
             && matches!(
@@ -156,6 +162,18 @@ impl DeckLayer {
 
     pub fn texture(&self) -> Option<egui::TextureId> {
         self.frame.as_ref().map(|frame| frame.id)
+    }
+
+    /// Normal stops/unloads/EOF can fade a final frame; decoder failures and
+    /// replaced generations must never leave an old frame visible.
+    pub fn texture_available(&self) -> bool {
+        let player = self.player.as_ref().unwrap();
+        let media = player.telemetry();
+        self.has_frame
+            && self.error.is_none()
+            && media.error.is_none()
+            && media.loaded
+            && media.generation == player.generation()
     }
 
     pub fn fail(&mut self, error: String) {
@@ -184,6 +202,116 @@ pub(super) struct VideoFrame {
     pub framebuffer: glow::NativeFramebuffer,
     pub id: egui::TextureId,
     pub size: [u32; 2],
+}
+
+/// Explicitly enabled by the isolated native graphics test, never in release.
+#[cfg(debug_assertions)]
+pub(super) struct FrameProbe {
+    last: Option<Instant>,
+    last_title: Option<String>,
+    captures: usize,
+}
+
+#[cfg(debug_assertions)]
+impl FrameProbe {
+    pub fn from_environment() -> Option<Self> {
+        std::env::var_os("MIXXX_OSD_TEST_FRAME_PROBE").map(|_| Self {
+            last: None,
+            last_title: None,
+            captures: 0,
+        })
+    }
+
+    pub fn sample(
+        &mut self,
+        graphics: &GlWindow,
+        weights: crate::mixing::BlendWeights,
+        now: Instant,
+        snapshot: &crate::receiver::ReceiverSnapshot,
+    ) {
+        if self.last.is_some_and(|at| {
+            now.saturating_duration_since(at) < std::time::Duration::from_millis(200)
+        }) {
+            return;
+        }
+        self.last = Some(now);
+        let size = graphics.window.inner_size();
+        let mut pixel = [0u8; 4];
+        // SAFETY: the output context and its default backbuffer are current;
+        // four bytes suffice for one RGBA/UNSIGNED_BYTE pixel.
+        unsafe {
+            graphics.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            graphics.gl.read_pixels(
+                (size.width / 2) as i32,
+                (size.height / 2) as i32,
+                1,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixel)),
+            );
+        }
+        eprintln!(
+            "Frame probe: rgb={:?} advert={:.3} decks={:?}",
+            &pixel[..3],
+            weights.advert,
+            weights.decks
+        );
+        let title = snapshot
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.title.as_deref())
+            .unwrap_or("");
+        let mut overlay = vec![0u8; size.width as usize * (size.height / 3) as usize * 4];
+        // SAFETY: the current output backbuffer is read into exactly sized
+        // RGBA storage; the lower third contains the actual painted OSD.
+        unsafe {
+            graphics.gl.read_pixels(
+                0,
+                0,
+                size.width as i32,
+                (size.height / 3) as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut overlay)),
+            );
+        }
+        let white = overlay
+            .chunks_exact(4)
+            .filter(|pixel| pixel[..3].iter().all(|value| *value > 220))
+            .count();
+        eprintln!("Overlay probe: title={title:?} white_pixels={white}");
+        if self.last_title.as_deref() != Some(title) {
+            self.last_title = Some(title.to_owned());
+            if let Some(directory) = std::env::var_os("MIXXX_OSD_TEST_CAPTURE_DIR") {
+                let mut rgba = vec![0u8; size.width as usize * size.height as usize * 4];
+                // SAFETY: complete output framebuffer and exactly sized storage.
+                unsafe {
+                    graphics.gl.read_pixels(
+                        0,
+                        0,
+                        size.width as i32,
+                        size.height as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(Some(&mut rgba)),
+                    );
+                }
+                let mut ppm = format!("P6\n{} {}\n255\n", size.width, size.height).into_bytes();
+                for row in rgba.chunks_exact(size.width as usize * 4).rev() {
+                    for pixel in row.chunks_exact(4) {
+                        ppm.extend_from_slice(&pixel[..3]);
+                    }
+                }
+                let path = std::path::PathBuf::from(directory)
+                    .join(format!("actual-osd-{:02}.ppm", self.captures));
+                if let Err(error) = std::fs::write(path, ppm) {
+                    eprintln!("Test frame capture failed: {error}");
+                }
+                self.captures += 1;
+            }
+        }
+    }
 }
 
 impl VideoFrame {

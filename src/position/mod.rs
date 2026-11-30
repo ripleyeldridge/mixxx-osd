@@ -40,6 +40,7 @@ pub struct DeckPosition {
     /// Nominal speed only: slider range/orientation and reverse, not scratch speed.
     pub rate_x10000: i32,
     pub contribution: Option<u16>,
+    pub identity: Option<protocol::TrackIdentity>,
     pub session: u32,
     pub sequence: u32,
     pub stale: bool,
@@ -122,6 +123,7 @@ impl Tracker {
             duration_ms: report.duration_ms,
             rate_x10000: report.rate_x10000,
             contribution: report.contribution,
+            identity: report.identity,
             session: report.session,
             sequence: report.sequence,
             stale: false,
@@ -160,6 +162,7 @@ mod tests {
             duration_ms: 120_000,
             rate_x10000: 10_000,
             contribution: None,
+            identity: None,
         }
     }
 

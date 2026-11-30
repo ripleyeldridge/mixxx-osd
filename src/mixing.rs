@@ -1,8 +1,5 @@
-//! Manual deck-slot assignments and pure advert/deck composition mathematics.
-use crate::{
-    media::validate_video,
-    position::{DeckPosition, PositionSnapshot},
-};
+//! Automatic deck file identity and pure advert/deck composition mathematics.
+use crate::position::{DeckPosition, PositionSnapshot};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Instant};
 
@@ -17,79 +14,71 @@ pub struct DeckVideoSettings {
 pub struct ActiveAssignment {
     pub path: String,
     pub revision: u64,
-    binding: Option<(u32, u64)>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ManualDeck {
+pub struct AutoDeck {
     pub settings: DeckVideoSettings,
     pub active: Option<ActiveAssignment>,
     pub notice: Option<&'static str>,
+    identity: Option<(u32, crate::position::protocol::TrackIdentity)>,
     revision: u64,
 }
 
-impl ManualDeck {
-    pub fn new(settings: DeckVideoSettings) -> Self {
+impl AutoDeck {
+    pub fn new(mut settings: DeckVideoSettings) -> Self {
+        // Legacy saved file choices must never override the detected source.
+        settings.video_path.clear();
         Self {
             settings,
             ..Self::default()
         }
     }
 
-    pub fn assign(&mut self) -> Result<(), String> {
-        let path = validate_video(Path::new(&self.settings.video_path))?;
-        let path = path
-            .to_str()
-            .ok_or("video path is not valid UTF-8")?
-            .to_owned();
-        self.settings.video_path = path.clone();
-        self.revision = self.revision.wrapping_add(1).max(1);
-        self.active = Some(ActiveAssignment {
-            path,
-            revision: self.revision,
-            binding: None,
-        });
-        self.notice = Some("Assigned; waiting for a fresh loaded-deck report");
-        Ok(())
-    }
-
-    pub fn clear(&mut self) {
+    pub fn refresh(&mut self, report: Option<&DeckPosition>, now: Instant) {
+        let Some(report) = report.filter(|report| report.fresh_at(now)) else {
+            return; // The follower and blend safety gate hide stale layers.
+        };
+        let Some(identity) = report.identity.as_ref() else {
+            self.active = None;
+            self.identity = None;
+            self.notice = Some("Automatic video needs patched Mixxx and the updated mapping");
+            return;
+        };
+        if !report.loaded {
+            self.active = None;
+            self.identity = None;
+            self.notice = Some("Empty deck — advert");
+            return;
+        }
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|(session, previous)| *session == report.session && previous == identity)
+        {
+            return;
+        }
+        self.identity = Some((report.session, identity.clone()));
         self.active = None;
-        self.settings = DeckVideoSettings::default();
+        self.revision = self.revision.wrapping_add(1).max(1);
+        let extension = Path::new(&identity.path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !crate::media::VIDEO_EXTENSIONS.contains(&extension.as_str()) {
+            self.notice = Some("Audio-only / non-video file — advert");
+            return;
+        }
+        self.active = Some(ActiveAssignment {
+            path: identity.path.clone(),
+            revision: self.revision,
+        });
         self.notice = None;
     }
 
-    pub fn refresh(&mut self, report: Option<&DeckPosition>, now: Instant) {
-        let Some(active) = self.active.as_mut() else {
-            return;
-        };
-        let Some(report) = report.filter(|report| report.fresh_at(now)) else {
-            return;
-        };
-        match active.binding {
-            None if report.loaded => {
-                active.binding = Some((report.session, report.duration_ms));
-                self.notice = None;
-            }
-            Some(_) if !report.loaded => {
-                self.active = None;
-                self.notice = Some("Deck unloaded; assign again for the next track");
-            }
-            Some((session, duration))
-                if session != report.session || duration.abs_diff(report.duration_ms) > 100 =>
-            {
-                self.active = None;
-                self.notice =
-                    Some("Deck session/duration changed; verify the track and assign again");
-            }
-            _ => {}
-        }
-    }
-
     pub fn bound(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|active| active.binding.is_some())
+        self.active.is_some()
     }
 }
 
@@ -247,6 +236,7 @@ mod tests {
             duration_ms: 120_000,
             rate_x10000: 10_000,
             contribution: weight,
+            identity: None,
             sequence: 1,
             stale: false,
             received_at: now,
@@ -352,82 +342,71 @@ mod tests {
             BlendWeights::default()
         );
     }
-    #[test]
-    fn bound_assignments_disarm_on_unload_or_session_change_not_cues() {
-        let now = Instant::now();
-        let mut manual = ManualDeck {
-            active: Some(ActiveAssignment {
-                path: "/video.mp4".into(),
-                revision: 1,
-                binding: None,
-            }),
-            ..ManualDeck::default()
-        };
-        let mut report = deck(now, 1, Some(0));
-        manual.refresh(Some(&report), now);
-        assert!(manual.bound());
-        report.position_ms = 50_000;
-        manual.refresh(Some(&report), now);
-        assert!(manual.active.is_some());
-        report.loaded = false;
-        manual.refresh(Some(&report), now);
-        assert!(manual.active.is_none());
-        manual.active = Some(ActiveAssignment {
-            path: "/other.mp4".into(),
-            revision: 2,
-            binding: Some((1, 120_000)),
+    fn identified(now: Instant, path: &str, generation: u32) -> DeckPosition {
+        let mut report = deck(now, 1, Some(10_000));
+        report.identity = Some(crate::position::protocol::TrackIdentity {
+            path: path.into(),
+            track_id: "123".into(),
+            generation,
         });
+        report
+    }
+
+    #[test]
+    fn automatic_files_ignore_draft_paths_cues_and_duration_updates() {
+        let now = Instant::now();
+        let mut auto = AutoDeck::new(DeckVideoSettings {
+            video_path: "/old-draft.mp4".into(),
+            offset_ms: 100,
+        });
+        assert!(auto.active.is_none());
+        assert!(auto.settings.video_path.is_empty());
+        let mut report = identified(now, "/actual vidéo.mp4", 1);
+        auto.refresh(Some(&report), now);
+        let revision = auto.active.as_ref().unwrap().revision;
+        assert_eq!(auto.active.as_ref().unwrap().path, "/actual vidéo.mp4");
+        report.position_ms = 50_000;
+        report.duration_ms += 1000;
+        auto.refresh(Some(&report), now);
+        assert_eq!(auto.active.as_ref().unwrap().revision, revision);
+        assert_eq!(auto.settings.offset_ms, 100);
+    }
+
+    #[test]
+    fn identity_replaces_same_duration_track_and_reloads_same_file_generation() {
+        let now = Instant::now();
+        let mut auto = AutoDeck::default();
+        let mut report = identified(now, "/first.mp4", 1);
+        auto.refresh(Some(&report), now);
+        let first = auto.active.as_ref().unwrap().revision;
+        report.identity.as_mut().unwrap().path = "/second.mp4".into();
+        auto.refresh(Some(&report), now);
+        let second = auto.active.as_ref().unwrap().revision;
+        assert_ne!(first, second);
+        report.identity.as_mut().unwrap().generation = 2;
+        auto.refresh(Some(&report), now);
+        assert_ne!(auto.active.as_ref().unwrap().revision, second);
+        report.session += 1;
+        auto.refresh(Some(&report), now);
+        assert!(auto.active.as_ref().unwrap().revision > second + 1);
+    }
+
+    #[test]
+    fn empty_audio_only_and_legacy_decks_use_advert() {
+        let now = Instant::now();
+        let mut auto = AutoDeck::default();
+        let mut report = identified(now, "/video.mp4", 1);
+        auto.refresh(Some(&report), now);
+        assert!(auto.bound());
+        report.loaded = false;
+        auto.refresh(Some(&report), now);
+        assert!(!auto.bound());
         report.loaded = true;
-        report.session = 2;
-        manual.refresh(Some(&report), now);
-        assert!(manual.active.is_none());
-    }
-
-    #[test]
-    fn draft_edits_do_not_replace_active_path_and_only_fresh_reports_bind() {
-        let now = Instant::now();
-        let mut manual = ManualDeck {
-            active: Some(ActiveAssignment {
-                path: "/active.mp4".into(),
-                revision: 1,
-                binding: None,
-            }),
-            ..ManualDeck::default()
-        };
-        manual.settings.video_path = "/draft.mp4".into();
-        let mut report = deck(now, 1, Some(0));
-        report.stale = true;
-        manual.refresh(Some(&report), now);
-        assert!(!manual.bound());
-        report.stale = false;
-        manual.refresh(Some(&report), now);
-        assert!(manual.bound());
-        assert_eq!(manual.active.as_ref().unwrap().path, "/active.mp4");
-        manual.refresh(None, now);
-        assert!(manual.bound());
-        manual.clear();
-        assert!(manual.active.is_none());
-        assert_eq!(manual.settings, DeckVideoSettings::default());
-    }
-
-    #[test]
-    fn duration_changes_disarm_but_small_rounding_changes_do_not() {
-        let now = Instant::now();
-        let mut manual = ManualDeck {
-            active: Some(ActiveAssignment {
-                path: "/active.mp4".into(),
-                revision: 1,
-                binding: Some((1, 120_000)),
-            }),
-            ..ManualDeck::default()
-        };
-        let mut report = deck(now, 1, Some(0));
-        report.duration_ms += 100;
-        manual.refresh(Some(&report), now);
-        assert!(manual.bound());
-        report.duration_ms += 1;
-        manual.refresh(Some(&report), now);
-        assert!(manual.active.is_none());
-        assert!(manual.notice.is_some());
+        report.identity.as_mut().unwrap().path = "/audio.mp3".into();
+        auto.refresh(Some(&report), now);
+        assert!(!auto.bound());
+        report.identity = None;
+        auto.refresh(Some(&report), now);
+        assert!(auto.notice.unwrap().contains("patched Mixxx"));
     }
 }

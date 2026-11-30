@@ -372,15 +372,20 @@ fn query_fields(query: &str) -> io::Result<BTreeMap<String, String>> {
     percent_encoding::percent_decode_str(query)
         .decode_utf8()
         .map_err(|_| invalid("invalid query UTF-8"))?;
-    let mut fields = BTreeMap::new();
-    for (key, value) in form_urlencoded::parse(bytes) {
-        if fields.len() >= 16
-            || fields
-                .insert(key.into_owned(), value.into_owned())
-                .is_some()
-        {
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    for (index, (key, value)) in form_urlencoded::parse(bytes).enumerate() {
+        if index >= 16 {
             return Err(invalid("too many or duplicate query fields"));
         }
+        if let Some(previous) = fields.get(key.as_ref()) {
+            // libshout may add charset itself as well as receiving it from
+            // Mixxx. Only this redundant, identical hint may be repeated.
+            if key == "charset" && previous == value.as_ref() {
+                continue;
+            }
+            return Err(invalid("duplicate query fields"));
+        }
+        fields.insert(key.into_owned(), value.into_owned());
     }
     Ok(fields)
 }

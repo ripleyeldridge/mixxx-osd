@@ -4,7 +4,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-function bridge() {
+function bridge(identity = null, afterRead = null) {
     const messages = [];
     const controls = {
         track_loaded: 1, duration: 120, playposition: 0.5, play: 1,
@@ -41,11 +41,19 @@ function bridge() {
         midi: {
             sendSysexMsg(bytes, length) {
                 assert.equal(bytes.length, length);
-                assert.equal(length, 36);
+                if (!identity) assert.equal(length, 36);
                 messages.push(Array.from(bytes));
             },
         },
     };
+    if (identity) {
+        let reads = 0;
+        context.engine.getTrackFileInfo = (group) => {
+            if (afterRead) afterRead(++reads, identity);
+            return group === "[Channel1]" ? {...identity}
+                : {path: "", trackId: "", generation: 0};
+        };
+    }
     vm.createContext(context);
     vm.runInContext(fs.readFileSync(path.join(__dirname, "../mixxx/mixxx-osd-sync.js"), "utf8"), context);
     context.MixxxOsdSync.init();
@@ -63,6 +71,46 @@ test("encodes the same golden report as Rust and clears disabled decks", () => {
     assert.deepEqual(mapping.messages[0], golden);
     assert.equal(mapping.messages.length, 4);
     for (const message of mapping.messages.slice(1)) assert.equal(message[9], 0);
+});
+
+test("v3 identity matches Rust golden packet with Unicode/spaces and stable title edits", () => {
+    const identity = {path: "/Music Videos/日本語 🎵.mp4", trackId: "1234", generation: 7};
+    const mapping = bridge(identity);
+    const golden = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures/position-v3.json"), "utf8"));
+    assert.deepEqual(mapping.messages[0], golden);
+    assert.equal(mapping.messages[1][7], 3);
+    mapping.controls.title = "Edited title unrelated to identity";
+    mapping.tick();
+    // Only sequence and checksum change; the complete identity stays stable.
+    assert.deepEqual(mapping.messages[4].slice(34, -2), mapping.messages[0].slice(34, -2));
+    identity.generation++;
+    mapping.tick();
+    assert.notDeepEqual(mapping.messages[8].slice(34, 38), mapping.messages[0].slice(34, 38));
+});
+
+test("does not combine a replaced file with old timing", () => {
+    const identity = {path: "/first.mp4", trackId: "1", generation: 1};
+    const mapping = bridge(identity, (read, current) => {
+        if (read === 2) { current.path = "/second.mp4"; current.generation++; }
+    });
+    assert.equal(mapping.messages.length, 3);
+    assert.ok(mapping.messages.every(message => message[8] !== 1));
+    mapping.tick();
+    assert.equal(mapping.messages[3][8], 1);
+});
+
+test("unloaded files clear identity and oversized paths are not transmitted", () => {
+    const identity = {path: "/track.mp4", trackId: "42", generation: 1};
+    const mapping = bridge(identity);
+    mapping.controls.track_loaded = 0;
+    mapping.tick();
+    assert.equal(mapping.messages[4][9], 0);
+    assert.equal(mapping.messages[4].length, 43);
+    mapping.controls.track_loaded = 1;
+    identity.path = "/" + "x".repeat(4096);
+    const previous = mapping.messages.length;
+    mapping.tick();
+    assert.equal(mapping.messages.length, previous + 3);
 });
 
 test("mixer weight excludes a crossfaded-out or closed-fader deck", () => {
