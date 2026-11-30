@@ -6,7 +6,7 @@ external Icecast server and the mpv executable are not required.
 
 ## Run
 
-Start the built or installed executable **before starting the patched Mixxx**:
+Start the built or installed executable **before starting the patched Mixxx from https://github.com/ripleyeldridge/mixxx**:
 
 `mixxx-osd --gui --auto-video`
 
